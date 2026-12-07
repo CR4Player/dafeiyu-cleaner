@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>选项 - B站 AI 评论过滤</title>
+<link rel="icon" href="../icons/icon32.png" type="image/png">
+<link rel="icon" href="../icons/icon.svg" type="image/svg+xml" sizes="any">
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<div id="options-container">
+  <aside id="menubar">
+    <div id="title">
+      <img src="../icons/icon.svg" class="brand-logo" alt="B站 AI 评论过滤" width="56" height="56">
+      <div class="title-text">B站 AI 评论过滤</div>
+      <div id="version">v2.0.0</div>
+    </div>
+
+    <nav id="navigation" aria-label="设置分类">
+      <button class="tab-heading" data-for="behavior">检测与过滤</button>
+      <button class="tab-heading" data-for="deepseek">DeepSeek 复核</button>
+      <button class="tab-heading" data-for="lists">名单管理</button>
+      <button class="tab-heading" data-for="backup">外观与备份</button>
+    </nav>
+
+    <div id="sidebar-footer">
+      <div class="privacy-note">所有过滤均在本地生效，不读取 Cookie</div>
+    </div>
+  </aside>
+
+  <main id="options">
+    <!-- 检测与过滤 -->
+    <section id="behavior" class="option-group hidden">
+      <h2 class="group-title">检测与过滤</h2>
+
+      <div class="option-row">
+        <div class="switch-container">
+          <label class="switch">
+            <input id="enabled" type="checkbox">
+            <span class="slider round"></span>
+          </label>
+          <label class="switch-label" for="enabled">启用评论区与空间检测</label>
+        </div>
+        <div class="small-description">关闭后将暂停在 B 站页面中执行识别、标记与过滤操作。</div>
+      </div>
+
+      <div class="option-row">
+        <div class="optionLabel">检测到 AI 评论时的处理方式</div>
+        <div class="seg" id="mode">
+          <button data-v="mark">仅标记</button>
+          <button data-v="fold">折叠</button>
+          <button data-v="auto">自动隐藏</button>
+        </div>
+        <div class="small-description" id="mode-hint"></div>
+      </div>
+
+      <div class="option-row">
+        <div class="optionLabel">判定阈值：<strong id="th-val">60%</strong></div>
+        <div class="range-wrap">
+          <span>严格（45%）</span>
+          <input type="range" id="threshold" min="45" max="80" step="5">
+          <span>保守（80%）</span>
+        </div>
+        <div class="small-description" id="th-hint"></div>
+      </div>
+
+      <div class="option-row">
+        <div class="switch-container">
+          <label class="switch">
+            <input id="hideAtFish" type="checkbox">
+            <span class="slider round"></span>
+          </label>
+          <label class="switch-label" for="hideAtFish">同时隐藏 @ AI 账号的评论</label>
+        </div>
+        <div class="small-description">隐藏评论区中主动 @ 已识别 AI 账号（或符合典型 AI 桌宠命名特征账号）的互动评论，可在评论区顶部随时一键恢复。</div>
+      </div>
+
+      <div class="option-row">
+        <div class="switch-container">
+          <label class="switch">
+            <input id="spaceAutoInspect" type="checkbox">
+            <span class="slider round"></span>
+          </label>
+          <label class="switch-label" for="spaceAutoInspect">访问 UP 主空间主页时自动检测</label>
+        </div>
+        <div class="small-description">打开 B 站用户空间主页时自动读取公开资料与近期投稿，并在右上角显示检测面板；关闭后仍可通过工具栏弹窗手动打开。</div>
+      </div>
+
+      <div class="option-row">
+        <div class="inline-row">
+          <div>
+            <div class="optionLabel">跨页历史记录（已记录 <strong id="seen-n">0</strong> 个账号）</div>
+            <div class="small-description no-pad">同一账号在多个视频页面被识别为 AI 账号时提供加权依据，仅保存在本地浏览器。</div>
+          </div>
+          <button class="option-button secondary" id="seen-clear">清空记录</button>
+        </div>
+      </div>
+
+      <div class="option-row">
+        <div class="optionLabel">快捷键</div>
+        <div class="small-description no-pad">
+          <span class="key">Alt</span> + <span class="key">Shift</span> + <span class="key">S</span>
+          <span class="key-desc">一键隐藏当前页面已识别的 AI 评论（可在浏览器扩展快捷键设置中自定义）</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- DeepSeek 复核 -->
+    <section id="deepseek" class="option-group hidden">
+      <h2 class="group-title">DeepSeek API 复核（可选）</h2>
+
+      <div class="option-row">
+        <div class="switch-container">
+          <label class="switch">
+            <input id="llmEnabled" type="checkbox">
+            <span class="slider round"></span>
+          </label>
+          <label class="switch-label" for="llmEnabled">启用 DeepSeek 复核</label>
+        </div>
+        <div class="small-description">离线规则评分处于临界区间（20–85 分）的疑似账号，将调用您自己的 DeepSeek API Key 进行二次判断，并在本地缓存 7 天。</div>
+      </div>
+
+      <div id="ds-body">
+        <div class="option-row">
+          <label class="optionLabel" for="llmKey">DeepSeek API Key</label>
+          <div class="input-row">
+            <input type="password" id="llmKey" class="text-input" placeholder="sk-..." autocomplete="off" spellcheck="false">
+            <button class="option-button secondary icon-only" id="eye" title="显示或隐藏密钥"></button>
+          </div>
+          <div class="small-description no-pad">
+            密钥仅保存在本机 <code>chrome.storage.local</code>，请求仅发送至 <code>api.deepseek.com</code>。
+            <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noreferrer">前往申请 API Key ↗</a>
+          </div>
+        </div>
+
+        <div class="option-row">
+          <label class="optionLabel" for="llmModel">复核模型</label>
+          <select id="llmModel" class="select-input">
+            <option value="deepseek-flash">deepseek-flash（响应快，支持空间头像分析）</option>
+            <option value="deepseek-v4-pro">deepseek-v4-pro（精度更高）</option>
+          </select>
+        </div>
+
+        <div class="option-row">
+          <div class="switch-container">
+            <label class="switch">
+              <input id="llmAuto" type="checkbox">
+              <span class="slider round"></span>
+            </label>
+            <label class="switch-label" for="llmAuto">自动复核疑似账号</label>
+          </div>
+          <div class="small-description">开启后自动批量复核评论区和空间页中的不确定账号；关闭后仅在您手动点击「复核」时调用。</div>
+        </div>
+
+        <div class="option-row">
+          <div class="switch-container">
+            <label class="switch">
+              <input id="llmVision" type="checkbox">
+              <span class="slider round"></span>
+            </label>
+            <label class="switch-label" for="llmVision">空间检测时附带头像视觉分析</label>
+          </div>
+          <div class="small-description">使用支持视觉输入的模型（如 deepseek-flash）时，同时分析空间头像特征。</div>
+        </div>
+
+        <div class="option-row">
+          <div class="test-row">
+            <button class="option-button" id="test">测试连接</button>
+            <span id="test-res"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 名单管理 -->
+    <section id="lists" class="option-group hidden">
+      <h2 class="group-title">名单管理</h2>
+
+      <div class="option-row">
+        <div class="list-header">
+          <div class="optionLabel">屏蔽名单（<strong id="bl-n">0</strong>）</div>
+          <button class="option-button danger small" id="bl-clear">清空屏蔽名单</button>
+        </div>
+        <div class="list-toolbar">
+          <input type="text" id="bl-q" class="text-input" placeholder="按昵称或 UID 搜索屏蔽名单" autocomplete="off" spellcheck="false">
+        </div>
+        <ul class="account-list" id="bl"></ul>
+      </div>
+
+      <div class="option-row">
+        <div class="list-header">
+          <div class="optionLabel">白名单（<strong id="wl-n">0</strong>）</div>
+          <button class="option-button secondary small" id="wl-clear">清空白名单</button>
+        </div>
+        <div class="small-description no-pad">白名单中的账号不会再被标记或隐藏，可在评论旁点击「标记人类」添加。</div>
+        <ul class="account-list short" id="wl"></ul>
+      </div>
+    </section>
+
+    <!-- 外观与备份 -->
+    <section id="backup" class="option-group hidden">
+      <h2 class="group-title">外观与备份</h2>
+
+      <div class="option-row">
+        <div class="switch-container">
+          <label class="switch">
+            <input id="lightTheme" type="checkbox">
+            <span class="slider round"></span>
+          </label>
+          <label class="switch-label" for="lightTheme">设置页面使用浅色主题</label>
+        </div>
+        <div class="small-description">默认采用深色主题，开启后可切换为浅色主题。</div>
+      </div>
+
+      <div class="option-row">
+        <div class="optionLabel">导入与导出名单</div>
+        <div class="small-description no-pad">将屏蔽名单与白名单导出为 JSON 文件进行备份，或导入他人分享的名单（导入时自动合并，不会覆盖现有条目）。</div>
+        <div class="btn-group">
+          <button class="option-button" id="io-export">导出名单（JSON）</button>
+          <label class="option-button secondary">导入名单（JSON）<input type="file" id="io-import" accept="application/json,.json" hidden></label>
+        </div>
+      </div>
+
+      <div class="option-row">
+        <div class="optionLabel">重置配置</div>
+        <div class="small-description no-pad">将检测设置恢复为默认配置（不影响您的屏蔽名单、白名单与统计数据）。</div>
+        <div class="btn-group">
+          <button class="option-button danger" id="reset-settings">恢复默认设置</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script src="../src/icons.js"></script>
+<script src="../src/storage.js"></script>
+<script src="options.js"></script>
+</body>
+</html>

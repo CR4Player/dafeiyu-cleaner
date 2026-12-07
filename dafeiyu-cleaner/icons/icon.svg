@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Outer cyan shield matching BilibiliSponsorBlock silhouette and #00a1d6 palette -->
+  <path d="M256 18 C346 18 424 44 470 76 C484 86 490 100 490 118 V226 C490 356 392 454 270 494 C261 497 251 497 242 494 C120 454 22 356 22 226 V118 C22 100 28 86 42 76 C88 44 166 18 256 18 Z" fill="#00a1d6"/>
+  <!-- Crisp white inner ring -->
+  <path d="M256 54 C334 54 402 76 444 104 C452 110 456 118 456 128 V226 C456 336 372 422 264 458 C259 460 253 460 248 458 C140 422 56 336 56 226 V128 C56 118 60 110 68 104 C110 76 178 54 256 54 Z" fill="#ffffff"/>
+  <!-- Inner cyan shield -->
+  <path d="M256 80 C324 80 384 99 422 124 C427 128 430 133 430 140 V226 C430 322 356 398 260 431 C257 432 255 432 252 431 C156 398 82 322 82 226 V140 C82 133 85 128 90 124 C128 99 188 80 256 80 Z" fill="#00a1d6"/>
+  <!-- Clean white filter emblem -->
+  <path d="M160 176 H352 L282 262 V352 L230 324 V262 Z" fill="#ffffff"/>
+</svg>
