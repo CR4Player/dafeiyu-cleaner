@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "大肥鱼消除计划",
-  "short_name": "大肥鱼消除计划",
-  "version": "1.4.0",
-  "description": "鲸鱼娘清道夫上岗！识别 B 站评论区和空间主页的 AI 大肥鱼账号，标记、折叠、响指清场，赶它们回家吃白饭。可选 DeepSeek 精判。",
+  "name": "B站 AI 评论过滤",
+  "short_name": "AI 评论过滤",
+  "version": "2.0.0",
+  "description": "识别并过滤 B 站评论区及空间主页中的 AI 机器人与自动运营账号，支持标记、折叠、自动隐藏及可选 DeepSeek 复核。",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -12,27 +12,23 @@
   },
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "大肥鱼消除计划",
+    "default_title": "B站 AI 评论过滤",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"
     }
   },
   "options_ui": {
-    "page": "popup/popup.html",
+    "page": "options/options.html",
     "open_in_tab": true
   },
   "background": {
     "service_worker": "src/background.js"
   },
   "commands": {
-    "snap": {
+    "clean": {
       "suggested_key": { "default": "Alt+Shift+S" },
-      "description": "响指清场（当前页面）"
-    },
-    "cannon": {
-      "suggested_key": { "default": "Alt+Shift+B" },
-      "description": "打开泡泡大炮"
+      "description": "一键隐藏当前页 AI 评论"
     }
   },
   "permissions": [
@@ -71,31 +67,14 @@
       ],
       "js": [
         "src/icons.js",
-        "src/mascot.js",
-        "src/memes.js",
         "src/storage.js",
         "src/detector.js",
-        "src/fx.js",
-        "src/actors.js",
-        "src/weapons.js",
         "src/ui.js",
         "src/comments.js",
         "src/space.js",
         "src/content.js"
       ],
       "run_at": "document_idle"
-    }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "assets/dfy-display.woff2",
-        "assets/actors/*.webp",
-        "assets/weapons/*.webp"
-      ],
-      "matches": [
-        "https://*.bilibili.com/*"
-      ]
     }
   ]
 }

@@ -1,31 +1,26 @@
-/* 本地存储：设置、统计、遣返名单、白名单（全部只存在本机） */
+/* 本地存储：设置、统计、屏蔽名单、白名单与跨页缓存（仅存于本机） */
 (function () {
   const DFY = (globalThis.DFY = globalThis.DFY || {});
 
   DFY.DEFAULTS = {
     settings: {
       enabled: true,
-      mode: 'mark', // mark 只标记 | fold 折叠进白饭碗 | auto 自动赶走
-      weapon: 'random', // 赶走时用的武器：random | slap | gatling | broom | sock | rice
-      threshold: 60, // 大于等于此分数判定为大肥鱼
-      quiet: false, // 极简模式：不出场、不出声、不播动画，大肥鱼评论直接隐藏
-      hideAtFish: false, // 连 @ 大肥鱼的评论一起隐藏
-      showMascot: true,
-      mascotSize: 100, // 页面上鲸鱼娘的大小（%）
-      sound: true,
+      mode: 'mark', // mark 仅标记 | fold 折叠 | auto 自动隐藏
+      threshold: 60, // 大于等于此分数判定为 AI 账号
+      hideAtFish: false, // 同时隐藏 @ AI 账号的评论
+      spaceAutoInspect: true, // 打开空间主页时自动检测
+      theme: 'dark', // 设置页主题：dark | light
       llmEnabled: false,
       llmKey: '',
       llmModel: 'deepseek-flash',
-      llmAuto: true, // 自动精判可疑账号
-      llmVision: true, // 让 DeepSeek 看头像
+      llmAuto: true, // 自动复核疑似账号
+      llmVision: true, // 空间检测时附带头像分析
     },
-    stats: { total: 0, today: 0, day: '', chars: 0, snaps: 0, bubbles: 0, pets: 0, verdicts: 0, llmCalls: 0 },
+    stats: { total: 0, today: 0, day: '', chars: 0, cleans: 0, verdicts: 0, llmCalls: 0 },
     blocklist: {}, // mid -> {n, a, t, s}
     whitelist: {}, // mid -> {n, t}
-    seen: {}, // 前科记忆：mid -> {n, c: 被认出的页面数, k: 最近几个页面, t}
-    llmCache: {}, // DeepSeek 精判缓存：mid -> {ai, r, t}
-    mascotPos: null,
-    customMascot: '', // 用户自己上传的形象（dataURL，只存本机）
+    seen: {}, // 跨页历史记录：mid -> {n, c: 命中页面数, k: 最近页面列表, t}
+    llmCache: {}, // DeepSeek 复核缓存：mid -> {ai, r, t}
   };
 
   const hasChrome = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local;
@@ -92,8 +87,8 @@
     return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
   }
 
-  /** 记一笔赶走的大肥鱼 */
-  DFY.recordKick = async function (count, chars) {
+  /** 记录过滤评论数量与字数 */
+  DFY.recordHide = async function (count, chars) {
     const stats = await DFY.store.patch('stats', (s) => {
       if (s.day !== today()) {
         s.day = today();
@@ -105,6 +100,7 @@
     });
     return stats;
   };
+  DFY.recordKick = DFY.recordHide;
 
   DFY.bump = async function (field, n = 1) {
     return DFY.store.patch('stats', (s) => {
@@ -113,8 +109,9 @@
   };
 
   /*
-   * 跨页面记忆：同一账号在多个视频下都被认出是大肥鱼 → 下次直接加分；DeepSeek 精判结果缓存 7 天，省 Token。
-   * 多个标签页同时写时，只把本页新增的条目合并进去，不整体覆盖。
+   * 跨页记忆：同一账号在多个视频下被识别为 AI 账号时，后续识别提供历史加分；
+   * DeepSeek 复核结果本地缓存 7 天，避免重复消耗 API 配额。
+   * 多标签页并发写入时仅合并本页新增条目，避免相互覆盖。
    */
   const SEEN_MAX = 6000, LLM_MAX = 3000, LLM_TTL = 7 * 86400000;
   const prune = (obj, max) => {
@@ -138,7 +135,7 @@
       const m = location.pathname.match(/BV\w{10}|av\d+|ep\d+|ss\d+|\/(\d{3,})/i);
       return m ? m[1] || m[0] : location.pathname;
     },
-    /** 在当前页面以外，被认出是大肥鱼的页面数 */
+    /** 在当前页面以外被识别为 AI 账号的页面数 */
     prior(mid) {
       const s = this.seen[mid];
       if (!s) return 0;
@@ -161,7 +158,7 @@
       return c && Date.now() - c.t < LLM_TTL ? c : null;
     },
     llmPut(mid, ai, r) {
-      const c = { ai, r: String(r || '').slice(0, 60), t: Date.now() };
+      const c = { ai, r: String(r || '').slice(0, 80), t: Date.now() };
       this.llm[mid] = c;
       this.pending.llm[mid] = c;
       this.save();
@@ -189,5 +186,4 @@
       }, 2000);
     },
   };
-
 })();
