@@ -85,7 +85,7 @@
           .slice(0, 500)
           .map(
             ([mid, v]) =>
-              `<li>${v.a ? `<img src="${esc(v.a.replace(/^http:/, 'https:'))}@52w_52h.webp" referrerpolicy="no-referrer" alt="" onerror="this.style.visibility='hidden'">` : '<img alt="">'}<a class="n" href="https://space.bilibili.com/${esc(mid)}" target="_blank" rel="noreferrer">${esc(v.n || mid)}</a><span class="d">UID ${esc(mid)} · ${v.t ? new Date(v.t).toLocaleDateString() : '导入'}</span><button data-un="${esc(mid)}">移出</button></li>`
+              `<li>${v.a ? `<img src="${esc(v.a.replace(/^http:/, 'https:'))}@52w_52h.webp" referrerpolicy="no-referrer" alt="">` : '<img alt="">'}<a class="n" href="https://space.bilibili.com/${esc(mid)}" target="_blank" rel="noreferrer">${esc(v.n || mid)}</a><span class="d">UID ${esc(mid)} · ${v.t ? new Date(v.t).toLocaleDateString() : '导入'}</span><button data-un="${esc(mid)}">移出</button></li>`
           )
           .join('')
       : `<li class="empty">${q ? '未找到匹配账号' : '屏蔽名单为空'}</li>`;
@@ -253,6 +253,14 @@
     renderSettings();
     toast('已恢复默认设置');
   });
+  $('bl').addEventListener(
+    'error',
+    (e) => {
+      if (e.target && e.target.tagName === 'IMG') e.target.style.visibility = 'hidden';
+    },
+    true
+  );
+
   $('bl-q').oninput = renderLists;
 
   /* ---------- 导入 / 导出 ---------- */
