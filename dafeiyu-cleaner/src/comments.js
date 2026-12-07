@@ -237,7 +237,7 @@ button:hover{text-decoration:underline}
   };
 
   const BADGE_CSS = `
-.dfy-b{display:inline-flex;align-items:center;gap:5px;margin-left:8px;vertical-align:middle;font-family:"PingFang SC","HarmonyOS_Regular","Microsoft YaHei",sans-serif}
+.dfy-b{display:inline-flex;align-items:center;gap:5px;margin:0 6px 0 8px;vertical-align:middle;font-family:"PingFang SC","HarmonyOS_Regular","Microsoft YaHei",sans-serif}
 .dfy-b svg{flex:none;display:block}
 .dfy-tag{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;padding:0 7px;height:20px;border-radius:4px;cursor:help;white-space:nowrap;user-select:none;border:1px solid transparent}
 .dfy-b[data-l="fish"] .dfy-tag{background:rgba(242,93,100,.12);color:#e04850;border-color:rgba(242,93,100,.35)}
@@ -250,8 +250,8 @@ button:hover{text-decoration:underline}
 .dfy-hide:hover{background:rgba(242,93,100,.12);border-color:rgba(242,93,100,.55);color:#d0323a}
 .dfy-llm{color:#00a1d6;border-color:rgba(0,161,214,.4)}
 .dfy-llm:hover{background:rgba(0,161,214,.12);border-color:#00a1d6;color:#008fbe}
-:host([dfy-level="fish"]) #body{box-shadow:inset 3px 0 0 #e04850}
-:host([dfy-level="suspect"]) #body{box-shadow:inset 3px 0 0 #e6a23c}
+:host(:not([dfy-reply])[dfy-level="fish"]) #body{box-shadow:inset 3px 0 0 #e04850}
+:host(:not([dfy-reply])[dfy-level="suspect"]) #body{box-shadow:inset 3px 0 0 #e6a23c}
 `;
 
   function ensureStyle(root) {
@@ -297,6 +297,7 @@ button:hover{text-decoration:underline}
     const v = a.verdict;
     const show = v.level !== 'human' || (a.llm && DFY.settings.llmEnabled);
     p.host.setAttribute('dfy-level', v.level);
+    p.host.toggleAttribute('dfy-reply', !!isReply);
     let b = p.root.querySelector('.dfy-b');
     if (!show) {
       if (b) b.remove();
