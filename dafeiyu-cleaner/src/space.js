@@ -95,7 +95,7 @@
   };
 
   /* ---------------- 检测报告卡片 ---------------- */
-  let card = null, pill = null, current = null, running = false;
+  let card = null, pill = null, current = null, currentState = {}, expanded = false, running = false;
 
   function levelInfo(score) {
     const lv = DFY.levelOf(score, DFY.settings.threshold);
@@ -171,21 +171,30 @@
     if (pill) pill.style.display = 'none';
   }
 
-  function showPill(r) {
+  function showPill(r, state = {}) {
     if (!DFY.ui.root) DFY.ui.mount();
     if (!pill) {
       pill = document.createElement('button');
       pill.className = 'btn pill';
+      pill.title = '点击展开账号 AI 特征检测面板';
       DFY.ui.root.querySelector('.wrap').appendChild(pill);
       pill.onclick = () => {
-        pill.style.display = 'none';
-        if (card) card.style.display = '';
+        if (!current) return;
+        expanded = true;
+        mountCard(current, currentState);
       };
     }
     const blocked = DFY.lists.block[r.prof.mid];
     const info = levelInfo(r.score);
-    pill.innerHTML = `${DFY.icon('shield', 14, 2.2)}${blocked ? '已屏蔽' : info.label} · ${r.score}%`;
+    pill.innerHTML = `${DFY.icon('shield', 14, 2.2)}${blocked ? '已屏蔽' : info.label} · ${r.score}%${state.llmLoading ? ' · 复核中' : ''}`;
     pill.style.display = '';
+    if (card) card.style.display = 'none';
+  }
+
+  function syncView(r, state = {}) {
+    currentState = state;
+    if (expanded) mountCard(r, state);
+    else showPill(r, state);
   }
 
   async function onClick(e) {
@@ -194,8 +203,8 @@
     const act = a.dataset.a;
     const p = current.prof;
     if (act === 'close' || act === 'min') {
-      card.style.display = 'none';
-      showPill(current);
+      expanded = false;
+      syncView(current, currentState);
     } else if (act === 'block') {
       await DFY.store.patch('blocklist', (b) => {
         b[p.mid] = { n: p.uname, a: p.avatar, t: Date.now(), s: current.score };
@@ -207,7 +216,7 @@
       delete DFY.lists.white[p.mid];
       await DFY.recordHide(1, 0);
       current.score = Math.max(current.score, 99);
-      mountCard(current, {});
+      syncView(current, {});
       DFY.ui.toast({ icon: 'hide', title: `已将 @${p.uname} 加入屏蔽名单`, desc: '其在评论区的发言将自动处理' });
     } else if (act === 'unblock') {
       await DFY.store.patch('blocklist', (b) => {
@@ -215,7 +224,7 @@
       });
       delete DFY.lists.block[p.mid];
       current.score = current.offline;
-      mountCard(current, {});
+      syncView(current, {});
       DFY.ui.toast({ icon: 'undo', title: `已将 @${p.uname} 移出屏蔽名单` });
     } else if (act === 'white') {
       await DFY.store.patch('whitelist', (w) => {
@@ -228,7 +237,7 @@
       delete DFY.lists.block[p.mid];
       current.score = 0;
       current.reasons.unshift({ w: -99, why: '已加入白名单' });
-      mountCard(current, {});
+      syncView(current, {});
       DFY.ui.toast({ icon: 'check', tone: 'ok', title: `已将 @${p.uname} 加入白名单` });
     } else if (act === 'llm') {
       S.llm(current);
@@ -238,7 +247,7 @@
   }
 
   S.llm = async function (r) {
-    mountCard(r, { llmLoading: true });
+    syncView(r, { llmLoading: true });
     const res = await DFY.callBg({
       type: 'llm-space',
       model: DFY.settings.llmModel,
@@ -254,9 +263,12 @@
         avatar: r.prof.avatar,
       },
     });
+    if (current !== r) return;
     if (!res || !res.ok) {
-      DFY.ui.toast({ icon: 'alert', tone: 'danger', title: 'DeepSeek 复核失败', desc: (res && res.error) || '请稍后重试' });
-      mountCard(r, {});
+      if (expanded) {
+        DFY.ui.toast({ icon: 'alert', tone: 'danger', title: 'DeepSeek 复核失败', desc: (res && res.error) || '请稍后重试' });
+      }
+      syncView(r, {});
       return;
     }
     const j = res.result || {};
@@ -264,14 +276,15 @@
     if (j.avatar != null) r.reasons.push({ w: 0, why: `头像分析：${j.avatar}` });
     r.score = DFY.lists.white[r.prof.mid] ? 0 : Math.round(r.offline * 0.3 + r.llm.ai * 0.7);
     DFY.bump('llmCalls');
-    mountCard(r, {});
+    syncView(r, {});
   };
 
-  S.run = async function (force) {
+  S.run = async function (force, expand = false) {
     const mid = S.midFromUrl();
     if (!mid || running) return;
     if (!force && current && current.prof.mid === mid) return;
     running = true;
+    expanded = !!expand;
     try {
       if (card) {
         card.remove();
@@ -285,7 +298,7 @@
         r.reasons.unshift({ w: -99, why: '已加入白名单' });
       }
       current = r;
-      mountCard(r, {});
+      syncView(r, {});
       DFY.bump('verdicts');
       const s = DFY.settings;
       if (s.llmEnabled && s.llmKey && s.llmAuto && DFY.canLLM && r.score >= 20 && r.score < 85 && !DFY.lists.white[mid]) {
@@ -297,9 +310,12 @@
   };
 
   S.show = function () {
-    if (card) {
-      card.style.display = '';
-      if (pill) pill.style.display = 'none';
-    } else S.run(true);
+    const mid = S.midFromUrl();
+    expanded = true;
+    if (current && current.prof.mid === mid) {
+      syncView(current, currentState);
+    } else if (!running) {
+      S.run(true, true);
+    }
   };
 })();
