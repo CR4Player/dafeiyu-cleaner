@@ -41,15 +41,21 @@ async function getSettings() {
 
 function parseJSON(s) {
   if (!s) return null;
+  const raw = String(s).trim();
   try {
-    return JSON.parse(s);
-  } catch (e) {
-    const m = s.match(/\{[\s\S]*\}/);
-    if (m) {
-      try {
-        return JSON.parse(m[0]);
-      } catch (e2) {}
-    }
+    return JSON.parse(raw);
+  } catch (e) {}
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    try {
+      return JSON.parse(fenced[1].trim());
+    } catch (e) {}
+  }
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (m) {
+    try {
+      return JSON.parse(m[0]);
+    } catch (e) {}
   }
   return null;
 }
@@ -67,19 +73,20 @@ async function chat(messages, { key, model, maxTokens = 1200 }) {
     });
     const ms = Date.now() - t0;
     if (!r.ok) {
-      const msg = {
-        401: 'API Key 无效（401）',
-        402: '账户余额不足（402）',
-        429: '请求频率受限，请稍后重试（429）',
-        503: '服务暂不可用，请稍后重试（503）',
-      }[r.status] || `请求失败（HTTP ${r.status}）`;
+      const msg =
+        {
+          401: 'API Key 无效（401）',
+          402: '账户余额不足（402）',
+          429: '请求频率受限，请稍后重试（429）',
+          503: '服务暂不可用，请稍后重试（503）',
+        }[r.status] || `请求失败（HTTP ${r.status}）`;
       return { ok: false, error: msg, status: r.status, ms };
     }
     const j = await r.json();
     const m = (j.choices && j.choices[0] && j.choices[0].message) || {};
     return { ok: true, content: m.content || '', reasoning: m.reasoning_content || '', ms, usage: j.usage };
   } catch (e) {
-    return { ok: false, error: e.name === 'AbortError' ? '请求超时' : '网络错误：' + e.message, ms: Date.now() - t0 };
+    return { ok: false, error: e.name === 'AbortError' ? '请求超时' : '网络错误：' + e.message, aborted: e.name === 'AbortError', ms: Date.now() - t0 };
   } finally {
     clearTimeout(timer);
   }
@@ -101,12 +108,14 @@ async function judgeComments(items, model) {
   const s = await getSettings();
   if (!s.llmKey) return { ok: false, error: '未配置 DeepSeek API Key' };
   if (!(await consented())) return NO_CONSENT;
+  // 给思考模型的 reasoning_content + JSON 留足余量，避免批量复核时截断
+  const maxTokens = Math.min(8192, 2400 + items.length * 200);
   const res = await chat(
     [
       { role: 'system', content: SYS_COMMENTS },
       { role: 'user', content: JSON.stringify(items) },
     ],
-    { key: s.llmKey, model: model || s.llmModel, maxTokens: 1500 + items.length * 120 }
+    { key: s.llmKey, model: model || s.llmModel, maxTokens }
   );
   if (!res.ok) return res;
   const j = parseJSON(res.content);
@@ -134,15 +143,16 @@ async function judgeSpace(profile, model, vision) {
       { role: 'system', content: SYS_SPACE },
       { role: 'user', content },
     ],
-    { key: s.llmKey, model: m, maxTokens: 900 }
+    { key: s.llmKey, model: m, maxTokens: 1400 }
   );
-  if (!res.ok && useImg) {
+  // 仅在图片参数被拒（400/415/422）时降级纯文本重试，避免 401/402/429/超时白等 90 秒
+  if (!res.ok && useImg && (res.status === 400 || res.status === 415 || res.status === 422)) {
     res = await chat(
       [
         { role: 'system', content: SYS_SPACE },
         { role: 'user', content: text },
       ],
-      { key: s.llmKey, model: m, maxTokens: 900 }
+      { key: s.llmKey, model: m, maxTokens: 1400 }
     );
   }
   if (!res.ok) return res;
@@ -157,7 +167,7 @@ async function testKey(key, model) {
       { role: 'system', content: '仅输出 JSON：{"ok":true,"message":"连接正常"}' },
       { role: 'user', content: 'ping' },
     ],
-    { key, model: model || 'deepseek-flash', maxTokens: 120 }
+    { key, model: model || 'deepseek-flash', maxTokens: 300 }
   );
   if (!res.ok) return res;
   const j = parseJSON(res.content) || {};

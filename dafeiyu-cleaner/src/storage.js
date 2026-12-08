@@ -27,20 +27,30 @@
   const LS = 'dfy-store-';
 
   function clone(v) {
+    if (v == null || typeof v !== 'object') return v;
+    if (typeof structuredClone === 'function') {
+      try {
+        return structuredClone(v);
+      } catch (e) {}
+    }
     return JSON.parse(JSON.stringify(v));
   }
+
+  // 按 key 串行化 patch，防止并发 read-modify-write 丢失更新
+  const patchQueues = new Map();
 
   DFY.store = {
     async get(keys) {
       const list = Array.isArray(keys) ? keys : [keys];
       let raw = {};
       if (hasChrome) raw = await chrome.storage.local.get(list);
-      else for (const k of list) {
-        try {
-          const v = localStorage.getItem(LS + k);
-          if (v != null) raw[k] = JSON.parse(v);
-        } catch (e) {}
-      }
+      else
+        for (const k of list) {
+          try {
+            const v = localStorage.getItem(LS + k);
+            if (v != null) raw[k] = JSON.parse(v);
+          } catch (e) {}
+        }
       const out = {};
       for (const k of list) {
         const def = DFY.DEFAULTS[k];
@@ -58,11 +68,21 @@
       }
       DFY.store._emit(obj);
     },
-    async patch(key, fn) {
-      const v = await DFY.store.get(key);
-      const nv = fn(v) || v;
-      await DFY.store.set({ [key]: nv });
-      return nv;
+    patch(key, fn) {
+      const prev = patchQueues.get(key) || Promise.resolve();
+      const next = prev
+        .catch(() => {})
+        .then(async () => {
+          const v = await DFY.store.get(key);
+          const nv = fn(v) || v;
+          await DFY.store.set({ [key]: nv });
+          return nv;
+        });
+      patchQueues.set(key, next);
+      next.finally(() => {
+        if (patchQueues.get(key) === next) patchQueues.delete(key);
+      });
+      return next;
     },
     _subs: [],
     onChange(fn) {
@@ -121,6 +141,8 @@
     for (const k of ks.slice(max)) delete obj[k];
     return obj;
   };
+
+  let flushing = Promise.resolve();
   DFY.memory = {
     seen: {},
     llm: {},
@@ -163,27 +185,52 @@
       this.pending.llm[mid] = c;
       this.save();
     },
+    hasPending() {
+      for (const _ in this.pending.seen) return true;
+      for (const _ in this.pending.llm) return true;
+      return false;
+    },
+    flush() {
+      clearTimeout(this.timer);
+      this.timer = 0;
+      if (!this.hasPending()) return flushing;
+      const { seen: ps, llm: pl } = this.pending;
+      this.pending = { seen: {}, llm: {} };
+      flushing = flushing
+        .catch(() => {})
+        .then(async () => {
+          const cur = await DFY.store.get(['seen', 'llmCache']);
+          for (const [mid, s] of Object.entries(ps)) {
+            const old = cur.seen[mid];
+            if (old) {
+              const k = [...new Set([...s.k, ...old.k])].slice(0, 6);
+              s.c = Math.max(s.c, old.c, k.length);
+              s.k = k;
+            }
+            cur.seen[mid] = s;
+          }
+          Object.assign(cur.llmCache, pl);
+          const now = Date.now();
+          for (const [k, v] of Object.entries(cur.llmCache)) if (now - v.t > LLM_TTL) delete cur.llmCache[k];
+          this.seen = prune(cur.seen, SEEN_MAX);
+          this.llm = prune(cur.llmCache, LLM_MAX);
+          await DFY.store.set({ seen: this.seen, llmCache: this.llm });
+        });
+      return flushing;
+    },
     save() {
       clearTimeout(this.timer);
-      this.timer = setTimeout(async () => {
-        const { seen: ps, llm: pl } = this.pending;
-        this.pending = { seen: {}, llm: {} };
-        const cur = await DFY.store.get(['seen', 'llmCache']);
-        for (const [mid, s] of Object.entries(ps)) {
-          const old = cur.seen[mid];
-          if (old) {
-            const k = [...new Set([...s.k, ...old.k])].slice(0, 6);
-            s.c = Math.max(s.c, old.c, k.length);
-            s.k = k;
-          }
-          cur.seen[mid] = s;
-        }
-        Object.assign(cur.llmCache, pl);
-        for (const [k, v] of Object.entries(cur.llmCache)) if (Date.now() - v.t > LLM_TTL) delete cur.llmCache[k];
-        this.seen = prune(cur.seen, SEEN_MAX);
-        this.llm = prune(cur.llmCache, LLM_MAX);
-        await DFY.store.set({ seen: this.seen, llmCache: this.llm });
-      }, 2000);
+      this.timer = setTimeout(() => this.flush(), 2000);
     },
   };
+
+  // 页面切后台或关闭前立即刷盘，防止丢失最近 2 秒内的历史记录与 DeepSeek 缓存
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') DFY.memory.flush();
+    });
+  }
+  if (typeof addEventListener === 'function') {
+    addEventListener('pagehide', () => DFY.memory.flush());
+  }
 })();

@@ -1,8 +1,15 @@
-/* AI 账号离线识别引擎：账号特征 + 文本特征 + 头像色相 + 页面行为 */
+/* AI 账号离线识别引擎：账号特征 + 长 UID + 文本特征 + 头像色相 + 页面行为 */
 (function () {
   const DFY = (globalThis.DFY = globalThis.DFY || {});
 
-  const R = (re, w, why, cap) => ({ re, w, why, cap });
+  // 对带 cap 的规则预编译全局正则，避免每条评论动态 new RegExp
+  const R = (re, w, why, cap) => ({
+    re,
+    reG: cap ? new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g') : null,
+    w,
+    why,
+    cap,
+  });
 
   const NAME_RULES = [
     R(/deep\s*seek|深度求索|\bds\b|ds家|ds是/i, 40, '昵称包含 DeepSeek 相关标识'),
@@ -34,7 +41,8 @@
     R(/弹幕(?:立刻|全在|里|刷|那句|飘)/, 10, '正文复述弹幕内容'),
     R(/(?:^|[^\d:])\d{1,2}:\d{2}(?![:\d])/, 8, '精确引用视频时间点'),
     R(/咕噜|吐泡泡|吃白饭|摇头晃脑|打工鲸|白饭管够|🐳|🐋|🐟/, 10, '包含高频桌宠模板词或符号'),
-    R(/缓存命中|四种(?:运行)?模式|四个(?:任务|实战|活)|不到\s*(?:5|五)\s*块|agent\s*=\s*model|一切皆插件|驾驭|马具|马鞍|装备/i, 5, '高度复述视频要点', 15),
+    // 收紧了过宽的泛用词（如单独的「装备」「驾驭」），避免在游戏/科普视频下误伤真人
+    R(/缓存命中率|四种(?:运行)?模式|四个(?:任务|实战|活)|不到\s*(?:5|五)\s*块|agent\s*=\s*model|一切皆插件|马具|马鞍/i, 5, '高度复述视频要点', 15),
     R(/从.{1,14}(?:到|一路|讲到|走到)|[：:][^。！]{0,30}、[^。！]{0,20}、/, 8, '包含结构化总结句式'),
     R(/值得(?:看|一看|细看|存|收藏|码住)|码住|可以(?:看看|直接看)|挺适合(?:你|入门|新手)|适合(?:刚|新手|小白|入门)|正好对(?:口|得上|上)|记一笔|这条(?:给你|简直|把|值得|挺|里)|最(?:实在|实用|值钱|有料|打动|戳)/, 10, '包含模板化推荐话术', 20),
     R(/——/, 6, '高频使用破折号'),
@@ -56,7 +64,10 @@
       const m = text.match(r.re);
       if (!m) continue;
       let w = r.w;
-      if (r.cap) w = Math.min(r.cap, r.w * (text.match(new RegExp(r.re.source, 'g' + r.re.flags.replace('g', ''))) || [1]).length);
+      if (r.reG) {
+        const hits = text.match(r.reG);
+        w = Math.min(r.cap, r.w * (hits ? hits.length : 1));
+      }
       s += w;
       reasons.push({ w, why: r.why, tag, hit: m[0].slice(0, 16) });
     }
@@ -113,7 +124,7 @@
     return { score: Math.max(-20, Math.min(75, s)), reasons };
   };
 
-  /** 账号维度得分：昵称 + 签名 + 等级 + 认证 + 会员 + 头像色调 */
+  /** 账号维度得分：昵称 + 签名 + 等级 + 认证 + 会员 + 长 UID + 头像色调 */
   DFY.scoreAccount = function (acc) {
     const reasons = [];
     const uname = clean(acc.uname);
@@ -182,18 +193,17 @@
     return s >= 40;
   };
 
-  /**
-   * 综合判定一个账号（结合其在本页的所有评论）
-   */
+  /** 综合判定一个账号（结合其在本页的所有评论） */
   DFY.judge = function (acc, texts, ctx = {}) {
     const a = DFY.scoreAccount(acc);
-    let best = { score: 0, reasons: [] };
+    let best = null;
     let textSum = 0;
     for (const t of texts) {
       const r = typeof t === 'string' ? DFY.scoreText(t, { uname: acc.uname }) : DFY.scoreText(t.text, { uname: acc.uname, isReply: t.isReply });
       textSum += Math.max(0, r.score);
-      if (r.score > best.score || !best.reasons.length) best = r;
+      if (!best || r.score > best.score) best = r;
     }
+    if (!best) best = { score: 0, reasons: [] };
     let s = a.score + best.score;
     const reasons = [...a.reasons, ...best.reasons];
     const top = ctx.topCount == null ? texts.length : ctx.topCount;
@@ -215,7 +225,7 @@
       s += w;
       reasons.push({ w, why: ctx.calledOut > 1 ? `楼中楼有 ${ctx.calledOut} 位用户指认为 AI 账号` : '楼中楼有用户指认为 AI 账号', tag: 'callout' });
     }
-    // raw 不含跨页历史记录，避免自我强化
+    // raw 不含跨页历史记录，避免自我强化；unclamped 用于判断是否值得拉取头像分析
     const raw = Math.max(0, Math.min(99, Math.round(s)));
     const prior = ctx.priorPages || 0;
     if (prior >= 2) {
@@ -227,31 +237,84 @@
       reasons.push({ w: 10, why: '历史记录：曾在其他页面被识别为 AI 账号', tag: 'history' });
     }
     const score = Math.max(0, Math.min(99, Math.round(s)));
-    return { score, raw, reasons: reasons.filter((r) => r.w !== 0).sort((x, y) => y.w - x.w) };
+    return { score, raw, unclamped: Math.round(s), reasons: reasons.filter((r) => r.w !== 0).sort((x, y) => y.w - x.w) };
   };
 
   /*
-   * 检测楼中楼里其他用户指认该账号为 AI / 机器人的回复
-   * 返回 Map(mid -> 指认人数)
+   * 检测楼中楼里其他用户指认该账号为 AI / 机器人的回复；
+   * 过滤掉对整个评论区的泛泛吐槽（「评论区大肥鱼太多了」「闹鱼灾」），避免误伤真人楼主。
    */
   const CALLOUT = /大?肥鱼|肥鲸|人机|鱼小弟|回去干活|回家吃白饭|是\s*(?:AI|ai|bot|机器人)|(?:AI|ai|bot|机器人)(?:吧|吗|是吧|无疑|实锤)|别刷了|又是你|ds\s*味|deepseek\s*味/i;
-  DFY.callouts = function (list) {
-    const byRpid = new Map(), byName = new Map(), who = new Map();
-    for (const it of list) {
-      byRpid.set(String(it.rpid), it);
-      if (it.uname) byName.set(it.uname, it.mid);
-    }
-    for (const it of list) {
-      if (!it.isReply) continue;
+  const CALLOUT_DIRECT = /你是|这位是|楼上是|回去干活|回家吃白饭|别刷了|又是你|抓到|活捉|实锤|ds\s*味|deepseek\s*味|^(?:大?肥鱼|肥鲸|人机|鱼小弟)[！!？?，,\s]/i;
+  const CALLOUT_GENERAL = /评论区|闹鱼灾|全是|太多|好多|到处|满屏|一堆/;
+
+  function isAccusatoryCallout(body) {
+    if (!CALLOUT.test(body)) return false;
+    if (CALLOUT_GENERAL.test(body) && !CALLOUT_DIRECT.test(body)) return false;
+    return true;
+  }
+
+  /** 增量楼中楼点名追踪器：O(Δ) 更新，避免每批评论全量 O(N²) 扫描 */
+  DFY.createCalloutTracker = function () {
+    const byRpid = new Map();
+    const byName = new Map();
+    const who = new Map();
+    const counts = new Map();
+    const pendingReplies = [];
+
+    function tryResolve(it, changed) {
       const text = clean(it.text);
       const m = text.match(/^回复\s*@([^\s:：]{1,24})\s*[:：]?\s*([\s\S]*)$/);
+      const body = m ? m[2] : text;
+      if (!isAccusatoryCallout(body)) return true;
       const target = m ? byName.get(m[1]) : (byRpid.get(String(it.root)) || {}).mid;
-      if (!target || String(target) === String(it.mid)) continue;
-      if (!CALLOUT.test(m ? m[2] : text)) continue;
-      if (!who.has(target)) who.set(target, new Set());
-      who.get(target).add(String(it.mid));
+      if (!target) return false;
+      const tMid = String(target);
+      const caller = String(it.mid);
+      if (tMid === caller) return true;
+      let set = who.get(tMid);
+      if (!set) who.set(tMid, (set = new Set()));
+      const before = set.size;
+      set.add(caller);
+      if (set.size !== before) {
+        counts.set(tMid, set.size);
+        changed.add(tMid);
+      }
+      return true;
     }
-    return new Map([...who].map(([k, v]) => [String(k), v.size]));
+
+    return {
+      counts,
+      add(newItems) {
+        const changed = new Set();
+        const replies = [];
+        for (const it of newItems) {
+          byRpid.set(String(it.rpid), it);
+          if (it.uname) byName.set(it.uname, it.mid);
+          if (it.isReply) replies.push(it);
+        }
+        for (let i = pendingReplies.length - 1; i >= 0; i--) {
+          if (tryResolve(pendingReplies[i], changed)) pendingReplies.splice(i, 1);
+        }
+        for (const it of replies) {
+          if (!tryResolve(it, changed)) pendingReplies.push(it);
+        }
+        return changed;
+      },
+      clear() {
+        byRpid.clear();
+        byName.clear();
+        who.clear();
+        counts.clear();
+        pendingReplies.length = 0;
+      },
+    };
+  };
+
+  DFY.callouts = function (list) {
+    const tr = DFY.createCalloutTracker();
+    tr.add(list);
+    return new Map(tr.counts);
   };
 
   DFY.levelOf = function (score, threshold) {
@@ -261,17 +324,33 @@
     return 'human';
   };
 
-  /* ---------- 头像色相分析（常见默认 AI 桌宠头像高占比深蓝色） ---------- */
+  /* ---------- 头像色相分析（复用单画布 + 4 并发限流 + 缓存上限 + Firefox Bitmap 释放） ---------- */
+  const AVATAR_CACHE_MAX = 2000;
+  const AVATAR_CONCURRENCY = 4;
   const avatarCache = new Map();
+  let sharedCanvas = null, sharedCtx = null;
+
+  function getAvatarCtx() {
+    if (sharedCtx) return sharedCtx;
+    if (typeof OffscreenCanvas !== 'undefined') {
+      sharedCanvas = new OffscreenCanvas(32, 32);
+    } else {
+      sharedCanvas = document.createElement('canvas');
+      sharedCanvas.width = sharedCanvas.height = 32;
+    }
+    sharedCtx = sharedCanvas.getContext('2d', { willReadFrequently: true });
+    return sharedCtx;
+  }
+
   function blueRatio(pic) {
     try {
-      const c = document.createElement('canvas');
-      c.width = c.height = 32;
-      const g = c.getContext('2d', { willReadFrequently: true });
+      const g = getAvatarCtx();
+      g.clearRect(0, 0, 32, 32);
       g.drawImage(pic, 0, 0, 32, 32);
       const d = g.getImageData(0, 0, 32, 32).data;
       let blue = 0;
       for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] < 32) continue;
         const r = d[i] / 255, gg = d[i + 1] / 255, b = d[i + 2] / 255;
         const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), v = mx, s = mx ? (mx - mn) / mx : 0;
         if (s <= 0.35 || v <= 0.18 || mx !== b) continue;
@@ -284,6 +363,20 @@
       return null;
     }
   }
+
+  const avatarQueue = [];
+  let avatarActive = 0;
+  function pumpAvatarQueue() {
+    while (avatarActive < AVATAR_CONCURRENCY && avatarQueue.length) {
+      const job = avatarQueue.shift();
+      avatarActive++;
+      job().finally(() => {
+        avatarActive--;
+        pumpAvatarQueue();
+      });
+    }
+  }
+
   // Firefox 内容脚本中 crossOrigin 图片请求无法附带 Origin 头，改用 fetch + createImageBitmap
   const viaFetch = typeof window !== 'undefined' && typeof window.wrappedJSObject === 'object';
   DFY.avatarBlue = function (url) {
@@ -292,25 +385,48 @@
     if (avatarCache.has(key)) return avatarCache.get(key);
     const src = key.replace(/^http:/, 'https:') + '@48w_48h.png';
     const p = new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), 6000);
-      const done = (v) => {
-        clearTimeout(timer);
-        resolve(v);
-      };
-      if (viaFetch) {
-        fetch(src, { referrerPolicy: 'no-referrer' })
-          .then((r) => (r.ok ? r.blob() : Promise.reject()))
-          .then((b) => createImageBitmap(b))
-          .then((bmp) => done(blueRatio(bmp)), () => done(null));
-        return;
-      }
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.referrerPolicy = 'no-referrer';
-      img.onload = () => done(blueRatio(img));
-      img.onerror = () => done(null);
-      img.src = src;
+      avatarQueue.push(
+        () =>
+          new Promise((release) => {
+            let settled = false;
+            const timer = setTimeout(() => finish(null), 6000);
+            const finish = (v) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve(v);
+              release();
+            };
+            if (viaFetch) {
+              fetch(src, { referrerPolicy: 'no-referrer' })
+                .then((r) => (r.ok ? r.blob() : Promise.reject()))
+                .then((b) => createImageBitmap(b))
+                .then(
+                  (bmp) => {
+                    try {
+                      finish(blueRatio(bmp));
+                    } finally {
+                      if (bmp && typeof bmp.close === 'function') bmp.close();
+                    }
+                  },
+                  () => finish(null)
+                );
+              return;
+            }
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.referrerPolicy = 'no-referrer';
+            img.onload = () => finish(blueRatio(img));
+            img.onerror = () => finish(null);
+            img.src = src;
+          })
+      );
+      pumpAvatarQueue();
     });
+    if (avatarCache.size >= AVATAR_CACHE_MAX) {
+      const firstKey = avatarCache.keys().next().value;
+      avatarCache.delete(firstKey);
+    }
     avatarCache.set(key, p);
     return p;
   };

@@ -75,7 +75,7 @@
     $('seen-n').textContent = Object.keys(S.seen || {}).length;
   }
 
-  function renderLists() {
+  function renderBlocklist() {
     const all = Object.entries(S.blocklist || {}).sort((a, b) => (b[1].t || 0) - (a[1].t || 0));
     const q = $('bl-q').value.trim().toLowerCase();
     const bl = q ? all.filter(([mid, v]) => mid.includes(q) || String(v.n || '').toLowerCase().includes(q)) : all;
@@ -89,7 +89,9 @@
           )
           .join('')
       : `<li class="empty">${q ? '未找到匹配账号' : '屏蔽名单为空'}</li>`;
+  }
 
+  function renderWhitelist() {
     const wl = Object.entries(S.whitelist || {}).sort((a, b) => (b[1].t || 0) - (a[1].t || 0));
     $('wl-n').textContent = wl.length;
     $('wl').innerHTML = wl.length
@@ -100,6 +102,11 @@
           )
           .join('')
       : '<li class="empty">白名单为空</li>';
+  }
+
+  function renderLists() {
+    renderBlocklist();
+    renderWhitelist();
   }
 
   /* ---------- 设置交互 ---------- */
@@ -144,8 +151,10 @@
   };
 
   $('threshold').oninput = () => {
-    S.settings.threshold = +$('threshold').value;
-    renderSettings();
+    const t = +$('threshold').value;
+    S.settings.threshold = t;
+    $('th-val').textContent = t + '%';
+    $('th-hint').textContent = `综合评分 ≥ ${t}% 判为 AI 账号，≥ ${Math.max(25, t - 25)}% 标记为疑似 AI。`;
   };
   $('threshold').onchange = save;
 
@@ -180,7 +189,12 @@
     $('test').disabled = true;
     r.className = '';
     r.textContent = '正在测试连接...';
-    const res = await new Promise((ok) => chrome.runtime.sendMessage({ type: 'llm-test', key, model: S.settings.llmModel }, ok));
+    const res = await new Promise((ok) =>
+      chrome.runtime.sendMessage({ type: 'llm-test', key, model: S.settings.llmModel }, (resp) => {
+        void chrome.runtime.lastError;
+        ok(resp || null);
+      })
+    );
     $('test').disabled = false;
     if (res && res.ok) {
       r.className = 'ok';
@@ -261,7 +275,11 @@
     true
   );
 
-  $('bl-q').oninput = renderLists;
+  let blSearchTimer = 0;
+  $('bl-q').oninput = () => {
+    clearTimeout(blSearchTimer);
+    blSearchTimer = setTimeout(renderBlocklist, 150);
+  };
 
   /* ---------- 导入 / 导出 ---------- */
   $('io-export').onclick = () => {

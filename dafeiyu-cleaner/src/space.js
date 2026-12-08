@@ -95,7 +95,23 @@
   };
 
   /* ---------------- 检测报告卡片 ---------------- */
-  let card = null, pill = null, current = null, currentState = {}, expanded = false, running = false;
+  let card = null, pill = null, current = null, currentState = {}, expanded = false;
+  let spaceGen = 0;
+
+  S.teardown = function () {
+    spaceGen++;
+    if (card) {
+      card.remove();
+      card = null;
+    }
+    if (pill) {
+      pill.remove();
+      pill = null;
+    }
+    current = null;
+    currentState = {};
+    expanded = false;
+  };
 
   function levelInfo(score) {
     const lv = DFY.levelOf(score, DFY.settings.threshold);
@@ -247,6 +263,8 @@
   }
 
   S.llm = async function (r) {
+    const gen = spaceGen;
+    if (current !== r) return;
     syncView(r, { llmLoading: true });
     const res = await DFY.callBg({
       type: 'llm-space',
@@ -263,7 +281,7 @@
         avatar: r.prof.avatar,
       },
     });
-    if (current !== r) return;
+    if (gen !== spaceGen || current !== r) return;
     if (!res || !res.ok) {
       if (expanded) {
         DFY.ui.toast({ icon: 'alert', tone: 'danger', title: 'DeepSeek 复核失败', desc: (res && res.error) || '请稍后重试' });
@@ -281,31 +299,27 @@
 
   S.run = async function (force, expand = false) {
     const mid = S.midFromUrl();
-    if (!mid || running) return;
+    if (!mid) return;
     if (!force && current && current.prof.mid === mid) return;
-    running = true;
+    const gen = ++spaceGen;
     expanded = !!expand;
-    try {
-      if (card) {
-        card.remove();
-        card = null;
-      }
-      if (pill) pill.style.display = 'none';
-      const r = await S.inspect(mid);
-      if (!r) return;
-      if (DFY.lists.white[mid]) {
-        r.score = 0;
-        r.reasons.unshift({ w: -99, why: '已加入白名单' });
-      }
-      current = r;
-      syncView(r, {});
-      DFY.bump('verdicts');
-      const s = DFY.settings;
-      if (s.llmEnabled && s.llmKey && s.llmAuto && DFY.canLLM && r.score >= 20 && r.score < 85 && !DFY.lists.white[mid]) {
-        S.llm(r);
-      }
-    } finally {
-      running = false;
+    if (card) {
+      card.remove();
+      card = null;
+    }
+    if (pill) pill.style.display = 'none';
+    const r = await S.inspect(mid);
+    if (!r || gen !== spaceGen) return;
+    if (DFY.lists.white[mid]) {
+      r.score = 0;
+      r.reasons.unshift({ w: -99, why: '已加入白名单' });
+    }
+    current = r;
+    syncView(r, {});
+    DFY.bump('verdicts');
+    const s = DFY.settings;
+    if (s.llmEnabled && s.llmKey && s.llmAuto && DFY.canLLM && r.score >= 20 && r.score < 85 && !DFY.lists.white[mid]) {
+      S.llm(r);
     }
   };
 
@@ -314,7 +328,7 @@
     expanded = true;
     if (current && current.prof.mid === mid) {
       syncView(current, currentState);
-    } else if (!running) {
+    } else {
       S.run(true, true);
     }
   };
