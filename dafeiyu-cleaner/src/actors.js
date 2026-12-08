@@ -143,7 +143,7 @@
   A.clear = () => DFY.ui.layer && DFY.ui.layer.querySelectorAll('.dfy-actor').forEach((d) => d.remove());
 
   /* ---------------- 鲸鱼娘走位 ---------------- */
-  /** 走到视口坐标 (x, y)（鲸鱼娘左上角），返回 Promise */
+  /** 走到视口坐标 (x, y)（鲸鱼娘左上角），使用 GPU 合成层 transform 动画避免每帧触发 Layout */
   A.walkTo = async function (x, y, ms) {
     const m = DFY.ui.mascotEl;
     if (!m || m.style.display === 'none') return;
@@ -152,17 +152,21 @@
     x = Math.max(4, Math.min(innerWidth - W - 4, x));
     y = Math.max(50, Math.min(innerHeight - H - 4, y));
     const r = m.getBoundingClientRect();
-    const dist = Math.hypot(x - r.left, y - r.top);
+    const dx = x - r.left, dy = y - r.top;
+    const dist = Math.hypot(dx, dy);
     if (dist < 8) return;
     ms = ms || Math.min(900, 280 + dist * 0.7);
     m.classList.toggle('face-left', x < r.left);
     m.classList.add('walking');
-    m.style.transition = `left ${ms}ms cubic-bezier(.45,.05,.4,1), top ${ms}ms cubic-bezier(.45,.05,.4,1)`;
+    m.classList.toggle('left', x < innerWidth / 2);
+    const anim = m.animate(
+      [{ transform: 'translate3d(0,0,0)' }, { transform: `translate3d(${dx}px,${dy}px,0)` }],
+      { duration: ms, easing: 'cubic-bezier(.45,.05,.4,1)', fill: 'forwards' }
+    );
+    await anim.finished.catch(() => {});
     m.style.left = x + 'px';
     m.style.top = y + 'px';
-    m.classList.toggle('left', x < innerWidth / 2);
-    await sleep(ms);
-    m.style.transition = '';
+    anim.cancel();
     m.classList.remove('walking');
   };
   /** 走到某个视口点的右边（被赶走的一方从左边溜走，鲸鱼娘站右边往左赶） */

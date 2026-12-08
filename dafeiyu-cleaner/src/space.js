@@ -109,7 +109,6 @@ ${DFY.mascotCSS}
 .dfy-p-zoom{transition:transform .45s cubic-bezier(.3,1.5,.5,1)!important;transform:scale(1.7)!important;z-index:20!important;position:relative}
 .dfy-p-bubble{position:absolute;white-space:nowrap;background:#fffaf2;border:2.5px solid #151a3d;border-radius:14px;padding:6px 14px;font:700 15px "PingFang SC","Microsoft YaHei",sans-serif;color:#151a3d;box-shadow:3px 3px 0 rgba(21,26,61,.3);pointer-events:none;z-index:21}
 .dfy-p-bubble:after{content:"";position:absolute;left:-9px;bottom:10px;width:14px;height:14px;background:#fffaf2;border-left:2.5px solid #151a3d;border-bottom:2.5px solid #151a3d;transform:rotate(45deg)}
-@font-face{font-family:"DFY Display";src:url("${typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id ? chrome.runtime.getURL('assets/dfy-display.woff2') : ''}") format("woff2")}
 #dfy-page-layer{position:absolute;left:0;top:0;width:0;height:0;z-index:1000;pointer-events:none}
 #dfy-page-layer .dfy-actor{position:absolute}
 .dfy-p-stamp{position:absolute;white-space:nowrap;padding:2px 12px;border:4px double currentColor;border-radius:9px;font:400 26px "DFY Display","PingFang SC",sans-serif;letter-spacing:4px;transform:rotate(-10deg);background:rgba(255,255,255,.7);pointer-events:none}
@@ -180,9 +179,10 @@ ${DFY.mascotCSS}
       const b = this.put('dfy-p-bubble', DFY.esc(text), r.x + r.w * 1.45 + 10, r.y - r.h * 0.55);
       b.animate([{ transform: 'scale(.3)', transformOrigin: 'left bottom', opacity: 0 }, { transform: 'scale(1.08)', opacity: 1, offset: 0.7 }, { transform: 'none' }], { duration: 360, easing: 'ease-out' });
       clearTimeout(this._speakT);
+      clearTimeout(this._zoomT);
       this._speakT = setTimeout(() => {
         b.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 300 }).onfinish = () => b.remove();
-        setTimeout(() => av.classList.remove('dfy-p-zoom'), 1500);
+        this._zoomT = setTimeout(() => av.classList.remove('dfy-p-zoom'), 1500);
       }, ms);
     },
     /** 头像变灰 + 贴上「已遣返」胶带，旁边坐着一只在家吃白饭的大肥鱼 */
@@ -237,6 +237,27 @@ ${DFY.mascotCSS}
 
   /* ---------------- 报告卡片 ---------------- */
   let card = null, pill = null, current = null, running = false;
+  let spaceGen = 0, llmAutoTimer = 0, blockedSayTimer = 0;
+
+  S.teardown = function () {
+    spaceGen++;
+    clearTimeout(llmAutoTimer);
+    clearTimeout(blockedSayTimer);
+    clearTimeout(page._speakT);
+    clearTimeout(page._zoomT);
+    llmAutoTimer = 0;
+    blockedSayTimer = 0;
+    if (card) {
+      card.remove();
+      card = null;
+    }
+    if (pill) {
+      pill.remove();
+      pill = null;
+    }
+    page.clear();
+    current = null;
+  };
 
   function levelInfo(score) {
     const lv = DFY.levelOf(score, DFY.settings.threshold);
@@ -328,7 +349,7 @@ ${DFY.mascotCSS}
       await DFY.store.patch('whitelist', (w) => {
         delete w[p.mid];
       });
-      DFY.lists.block[p.mid] = { t: Date.now() };
+      DFY.lists.block[p.mid] = { n: p.uname, a: p.avatar, t: Date.now(), s: current.score };
       delete DFY.lists.white[p.mid];
       await DFY.recordKick(1, 0);
       current.score = Math.max(current.score, 99);
@@ -361,6 +382,8 @@ ${DFY.mascotCSS}
   }
 
   S.llm = async function (r) {
+    const gen = spaceGen;
+    if (current !== r) return;
     mountCard(r, { llmLoading: true });
     const th = DFY.ui.think(`嗯，用户想知道「${r.prof.uname}」是不是大肥鱼，我先看看 TA 的签名和投稿……`);
     const res = await DFY.callBg({
@@ -378,6 +401,10 @@ ${DFY.mascotCSS}
         avatar: r.prof.avatar,
       },
     });
+    if (gen !== spaceGen || current !== r) {
+      th.close();
+      return;
+    }
     if (!res || !res.ok) {
       th.close();
       DFY.ui.say(DFY.say('llmBusy'), { face: 'cry', ms: 3500 });
@@ -393,6 +420,7 @@ ${DFY.mascotCSS}
     r.score = DFY.lists.white[r.prof.mid] ? 0 : Math.round(r.offline * 0.3 + r.llm.ai * 0.7);
     DFY.bump('llmCalls');
     await sleep(600);
+    if (gen !== spaceGen || current !== r) return;
     mountCard(r, { slam: old !== levelInfo(r.score).lv });
     if (old !== levelInfo(r.score).lv) {
       slamFx(r);
@@ -419,6 +447,9 @@ ${DFY.mascotCSS}
     if (!mid || running) return;
     if (!force && current && current.prof.mid === mid) return;
     running = true;
+    const gen = ++spaceGen;
+    clearTimeout(llmAutoTimer);
+    clearTimeout(blockedSayTimer);
     try {
       if (card) {
         card.remove();
@@ -429,9 +460,8 @@ ${DFY.mascotCSS}
       const th = DFY.ui.think('嗯，用户打开了一个空间主页，我需要鉴定一下这位是不是大肥鱼……');
       const t0 = performance.now();
       const r = await S.inspect(mid);
-      if (!r) {
+      if (!r || gen !== spaceGen) {
         th.close();
-        running = false;
         return;
       }
       if (DFY.lists.white[mid]) {
@@ -441,14 +471,17 @@ ${DFY.mascotCSS}
       th.update(`嗯，用户打开了「${r.prof.uname}」的空间。签名、等级、头像、投稿节奏我都看了一遍……${r.reasons.slice(0, 3).map((x) => x.why).join('，')}。`);
       th.done(((performance.now() - t0) / 1000 + 0.6).toFixed(1), 2200);
       await sleep(900);
+      if (gen !== spaceGen) return;
       current = r;
       mountCard(r, { slam: true });
       slamFx(r);
       page.apply(r);
       DFY.bump('verdicts');
-      if (DFY.lists.block[mid]) setTimeout(() => DFY.ui.say(DFY.say('spaceBlocked'), { face: 'smug' }), 3400);
+      if (DFY.lists.block[mid]) blockedSayTimer = setTimeout(() => gen === spaceGen && DFY.ui.say(DFY.say('spaceBlocked'), { face: 'smug' }), 3400);
       const s = DFY.settings;
-      if (s.llmEnabled && s.llmKey && s.llmAuto && DFY.canLLM && r.score >= 20 && r.score < 85 && !DFY.lists.white[mid]) setTimeout(() => S.llm(r), 2600);
+      if (s.llmEnabled && s.llmKey && s.llmAuto && DFY.canLLM && r.score >= 20 && r.score < 85 && !DFY.lists.white[mid]) {
+        llmAutoTimer = setTimeout(() => gen === spaceGen && current === r && S.llm(r), 2600);
+      }
     } finally {
       running = false;
     }

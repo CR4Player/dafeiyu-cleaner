@@ -5,53 +5,226 @@
   const esc = (s) => DFY.esc(s);
 
   const items = new Map(); // rpid -> item
-  const accounts = new Map(); // mid -> {acc, rpids:Set, verdict, llm, pending}
+  const accounts = new Map(); // mid -> {acc, rpids:Set, verdict, llm, avatarRequested}
   const gone = new Set(); // 已赶走的 rpid
   const peeked = new Set(); // 折叠后被“偷看”的 rpid
   const spared = new Set(); // 本页被用户「放回来」的 mid，自动清场不再赶它
   const byName = new Map(); // 本页昵称 -> mid
   const atHidden = new Set(); // 因为 @ 了大肥鱼被隐藏的 rpid
+  const calloutTracker = DFY.createCalloutTracker();
   let atPeek = false; // 用户点了「显示」，本页不再隐藏 @ 大肥鱼的评论
-  const quiet = () => !!DFY.settings.quiet;
+  const quiet = () => !!(DFY.settings && DFY.settings.quiet);
   let upMid = '';
   let lastFound = 0, lastFishCount = 0;
+  let currentPageKey = '';
+
+  // @ 大肥鱼判断缓存：随 blocklist/whitelist/鱼判定变更按版本号失效
+  let atVersion = 1;
+  let cachedBlockedNamesVer = 0;
+  let cachedBlockedNames = new Set();
+  const atFishCache = new Map(); // rpid -> { ver, res }
+  C.invalidateAtCache = function () {
+    atVersion++;
+    atFishCache.clear();
+  };
+
+  /* ---------------- 头像惰性分析 + 批量合并渲染 ---------------- */
+  let avatarRenderTimer = 0;
+  function scheduleAvatarRender() {
+    if (avatarRenderTimer) return;
+    avatarRenderTimer = setTimeout(() => {
+      avatarRenderTimer = 0;
+      C.render();
+    }, 120);
+  }
+
+  /** 仅当头像的最高 +22 蓝色分可能影响等级或自动精判阈值时才发请求，避免无意义网络风暴 */
+  function maybeFetchAvatar(a) {
+    if (!a || a.avatarRequested || !a.acc.avatar || a.acc.avatarBlue !== undefined) return;
+    const mid = a.acc.mid;
+    if (DFY.lists.white[mid] || DFY.lists.block[mid]) return;
+    const v = a.verdict;
+    if (!v) return;
+    const t = (DFY.settings && DFY.settings.threshold) || 60;
+    const lowCut = Math.min(20, Math.max(25, t - 25));
+    // 已经稳超鱼阈值，或加上 22 分依然远低于可疑/精判门槛 -> 无需下载头像
+    if (v.score >= t) return;
+    if (v.unclamped != null && v.unclamped + 22 < lowCut) return;
+    a.avatarRequested = true;
+    const gen = pageGen;
+    DFY.avatarBlue(a.acc.avatar).then((b) => {
+      if (gen !== pageGen) return; // 已切页，丢弃过期结果
+      a.acc.avatarBlue = b;
+      const before = a.verdict && a.verdict.level;
+      judge(a);
+      if ((a.verdict && a.verdict.level) !== before) C.invalidateAtCache();
+      scheduleAvatarRender();
+      queueLLM();
+    });
+  }
+
+  let pageGen = 0;
+
+  /* ---------------- SPA 切页重置 / 停用清理 ---------------- */
+  let autoSnapDone = false, autoTimer = 0, autoBusy = false;
+  let autoCommentsIO = null;
+  let llmTimer = 0, llmRunning = false, llmAutoCount = 0;
+  const llmDone = new Set();
+  let snapping = false, kicking = false;
+
+  function stopAutoObserver() {
+    clearTimeout(autoTimer);
+    autoTimer = 0;
+    if (autoCommentsIO) {
+      autoCommentsIO.disconnect();
+      autoCommentsIO = null;
+    }
+  }
+
+  C.reset = function () {
+    pageGen++;
+    items.clear();
+    accounts.clear();
+    gone.clear();
+    peeked.clear();
+    spared.clear();
+    byName.clear();
+    atHidden.clear();
+    calloutTracker.clear();
+    atFishCache.clear();
+    atVersion++;
+    llmDone.clear();
+    clearTimeout(llmTimer);
+    llmTimer = 0;
+    llmRunning = false;
+    llmAutoCount = 0;
+    clearTimeout(avatarRenderTimer);
+    avatarRenderTimer = 0;
+    stopAutoObserver();
+    autoSnapDone = false;
+    autoBusy = false;
+    snapping = false;
+    kicking = false;
+    atPeek = false;
+    upMid = '';
+    lastFound = 0;
+    lastFishCount = 0;
+    C.fishCount = 0;
+    currentPageKey = DFY.memory.page();
+    if (note.el) note.el.remove();
+    note.el = null;
+    note.fish = [];
+    note.added = [];
+    note.chars = 0;
+    if (report.el) report.el.remove();
+    report.el = null;
+    report.data = null;
+    clearVisObserver();
+    if (DFY.ui && DFY.ui.root) DFY.ui.setCount(0);
+  };
+
+  C.onRouteChange = function () {
+    const nextKey = DFY.memory.page();
+    if (!currentPageKey) {
+      currentPageKey = nextKey;
+      return false;
+    }
+    if (nextKey !== currentPageKey) {
+      C.reset();
+      return true;
+    }
+    return false;
+  };
+
+  /** 关闭总开关时彻底还原页面评论区，不留残余标签/靶心/隐藏状态 */
+  C.teardown = function () {
+    stopAutoObserver();
+    clearTimeout(llmTimer);
+    llmTimer = 0;
+    clearTimeout(avatarRenderTimer);
+    avatarRenderTimer = 0;
+    eachRenderer((el, isReply) => {
+      unobserveEl(el);
+      const p = partsOf(el, isReply);
+      if (p) {
+        p.host.removeAttribute('dfy-level');
+        p.host.removeAttribute('dfy-q');
+        const lk = p.root.querySelector('.dfy-lock');
+        if (lk) lk.remove();
+        const b = p.root.querySelector('.dfy-b');
+        if (b) b.remove();
+      }
+      if (el.dataset.dfyFolded) {
+        const ph = el.previousElementSibling;
+        if (ph && ph.classList && ph.classList.contains('dfy-fold')) ph.remove();
+        delete el.dataset.dfyFolded;
+        el.style.display = '';
+      }
+      if (el.dataset.dfyGone) {
+        delete el.dataset.dfyGone;
+        el.style.display = '';
+      }
+      if (el.dataset.dfyAt) showAt(el);
+    });
+    if (note.el) {
+      note.el.remove();
+      note.el = null;
+    }
+    if (report.el) {
+      report.el.remove();
+      report.el = null;
+    }
+    if (DFY.ui && DFY.ui.root) {
+      DFY.ui.setCount(0);
+      DFY.ui.tip(false);
+    }
+  };
 
   /* ---------------- 数据接收 ---------------- */
   window.addEventListener('message', (e) => {
     if (e.source !== window || !e.data || e.data.source !== 'dfy-main' || e.data.type !== 'comments') return;
     if (!DFY.settings || !DFY.lists || !DFY.settings.enabled) return;
-    upMid = e.data.upMid || upMid;
-    const fresh = [];
+    // 若 SPA 切页后首波评论先于路由监听到达，自动先重置旧页面状态
+    C.onRouteChange();
+    if (e.data.upMid) upMid = e.data.upMid;
+    const freshMids = new Set();
+    const newItems = [];
     for (const it of e.data.items) {
-      if (!items.has(it.rpid)) fresh.push(it.mid);
+      if (!items.has(it.rpid)) {
+        freshMids.add(it.mid);
+        newItems.push(it);
+      }
       items.set(it.rpid, it);
       if (it.uname) byName.set(it.uname, it.mid);
       let a = accounts.get(it.mid);
       if (!a) {
-        a = { acc: { mid: it.mid, uname: it.uname, avatar: it.avatar, sign: it.sign, level: it.level, verify: it.verify, vip: it.vip }, rpids: new Set(), verdict: null, llm: null };
+        a = {
+          acc: { mid: it.mid, uname: it.uname, avatar: it.avatar, sign: it.sign, level: it.level, verify: it.verify, vip: it.vip },
+          rpids: new Set(),
+          verdict: null,
+          llm: null,
+          avatarRequested: false,
+        };
         const cached = DFY.memory.llmGet(it.mid);
         if (cached && DFY.settings.llmEnabled) a.llm = { ai: cached.ai, reason: cached.r, cached: true };
         accounts.set(it.mid, a);
-        DFY.avatarBlue(it.avatar).then((b) => {
-          a.acc.avatarBlue = b;
-          judge(a);
-          C.render();
-        });
       }
       a.rpids.add(it.rpid);
     }
-    for (const mid of new Set([...fresh, ...refreshCallouts()])) judge(accounts.get(mid));
+    const calloutChanged = newItems.length ? calloutTracker.add(newItems) : [];
+    let fishChanged = false;
+    for (const mid of new Set([...freshMids, ...calloutChanged])) {
+      const a = accounts.get(mid);
+      if (!a) continue;
+      const prevLv = a.verdict && a.verdict.level;
+      judge(a);
+      if ((a.verdict && a.verdict.level) !== prevLv && (prevLv === 'fish' || (a.verdict && a.verdict.level === 'fish'))) fishChanged = true;
+      maybeFetchAvatar(a);
+    }
+    if (fishChanged) C.invalidateAtCache();
     C.render();
     queueLLM();
   });
-
-  let callout = new Map(); // mid -> 被几个人点名是大肥鱼
-  function refreshCallouts() {
-    const next = DFY.callouts([...items.values()]);
-    const changed = [...next].filter(([mid, n]) => callout.get(mid) !== n).map(([mid]) => mid);
-    callout = next;
-    return changed;
-  }
 
   function textsOf(a) {
     return [...a.rpids].map((id) => items.get(id)).filter(Boolean);
@@ -62,10 +235,14 @@
     const its = textsOf(a);
     const mid = a.acc.mid;
     if (DFY.lists.white[mid]) {
-      a.verdict = { score: 0, level: 'human', reasons: [{ w: -99, why: '你说过这位是人类' }] };
+      a.verdict = { score: 0, offline: 0, unclamped: -99, level: 'human', reasons: [{ w: -99, why: '你说过这位是人类' }] };
       return;
     }
-    const off = DFY.judge(a.acc, its.map((i) => ({ text: i.text, isReply: i.isReply })), { upMid, topCount: its.filter((i) => !i.isReply).length, priorPages: DFY.memory.prior(mid), calledOut: callout.get(String(mid)) || 0 });
+    const off = DFY.judge(
+      a.acc,
+      its.map((i) => ({ text: i.text, isReply: i.isReply })),
+      { upMid, topCount: its.filter((i) => !i.isReply).length, priorPages: DFY.memory.prior(mid), calledOut: calloutTracker.counts.get(String(mid)) || 0 }
+    );
     let score = off.score;
     const reasons = off.reasons.slice();
     if (a.llm) score = Math.round(off.score * 0.45 + a.llm.ai * 0.55);
@@ -73,13 +250,32 @@
       score = Math.max(score, 99);
       reasons.unshift({ w: 99, why: '已在你的遣返名单里' });
     }
-    a.verdict = { score, offline: off.score, level: DFY.levelOf(score, DFY.settings.threshold), reasons };
+    a.verdict = { score, offline: off.score, unclamped: off.unclamped, level: DFY.levelOf(score, DFY.settings.threshold), reasons };
     // 只凭本页证据就够得上大肥鱼时才记前科（遣返名单、精判、前科本身都不算）
     if (off.raw >= DFY.settings.threshold && (!a.llm || a.llm.ai >= 50)) DFY.memory.mark(mid, a.acc.uname);
   }
+
   C.rejudgeAll = function () {
-    for (const a of accounts.values()) judge(a);
+    for (const a of accounts.values()) {
+      judge(a);
+      maybeFetchAvatar(a);
+    }
+    C.invalidateAtCache();
     C.render();
+  };
+
+  /** 仅重判发生变化的 mid（如其他标签页同步来的黑/白名单变更） */
+  C.rejudgeMids = function (mids) {
+    let any = false;
+    for (const mid of mids) {
+      const a = accounts.get(String(mid));
+      if (!a) continue;
+      judge(a);
+      maybeFetchAvatar(a);
+      any = true;
+    }
+    C.invalidateAtCache();
+    if (any || (DFY.settings && DFY.settings.hideAtFish)) C.render();
   };
 
   /* ---------------- @ 大肥鱼的评论（召唤它来看视频、跟它聊天） ---------------- */
@@ -88,16 +284,31 @@
     const a = accounts.get(String(mid));
     return !!(a && a.verdict && a.verdict.level === 'fish');
   }
-  /** 返回被 @ 的大肥鱼昵称，没有则返回空串 */
-  function atFish(it, blockedNames) {
+  function getBlockedNames() {
+    if (cachedBlockedNamesVer !== atVersion) {
+      cachedBlockedNames = new Set(Object.values(DFY.lists.block).map((b) => b.n).filter(Boolean));
+      cachedBlockedNamesVer = atVersion;
+    }
+    return cachedBlockedNames;
+  }
+  /** 返回被 @ 的大肥鱼昵称（带版本号缓存，避免每帧重复跑正则） */
+  function atFish(it) {
+    const c = atFishCache.get(it.rpid);
+    if (c && c.ver === atVersion) return c.res;
+    const blockedNames = getBlockedNames();
     const ats = new Map();
     for (const x of it.ats || []) ats.set(x.n, x.m);
     for (const m of it.text.matchAll(/@([^\s@:：，,。！!?？]{1,24})/g)) if (!ats.has(m[1])) ats.set(m[1], byName.get(m[1]) || '');
+    let res = '';
     for (const [n, mid] of ats) {
       if (mid && DFY.lists.white[mid]) continue;
-      if ((mid && fishMid(mid)) || blockedNames.has(n) || DFY.fishName(n)) return n;
+      if ((mid && fishMid(mid)) || blockedNames.has(n) || DFY.fishName(n)) {
+        res = n;
+        break;
+      }
     }
-    return '';
+    atFishCache.set(it.rpid, { ver: atVersion, res });
+    return res;
   }
   function showAt(el) {
     delete el.dataset.dfyAt;
@@ -172,13 +383,16 @@ button:hover{text-decoration:underline}
     },
   };
 
-  /** 极简模式：不播动画，直接隐藏并记一笔 */
+  /** 极简模式：不播动画，直接隐藏并批量记一笔（过滤掉已隐藏的条目） */
   async function quietHide(els) {
+    const fresh = [];
     const mids = new Set();
     let chars = 0;
     for (const el of els) {
       const id = el.getAttribute('data-dfy-rpid');
+      if (!id || gone.has(id)) continue;
       gone.add(id);
+      fresh.push(el);
       DFY.fx.collapse(el, 0);
       const it = items.get(id);
       if (it) {
@@ -186,15 +400,18 @@ button:hover{text-decoration:underline}
         mids.add(it.mid);
       }
     }
+    if (!fresh.length) return;
     const added = [];
+    const toBlock = [];
     for (const mid of mids) {
       const a = accounts.get(mid);
       if (!a) continue;
       if (!DFY.lists.block[mid]) added.push(mid);
-      await addBlock(a);
+      toBlock.push(a);
     }
-    await DFY.recordKick(els.length, chars);
-    note.addFish(els, added, chars);
+    await addBlocks(toBlock);
+    await DFY.recordKick(fresh.length, chars);
+    note.addFish(fresh, added, chars);
     C.render();
   }
 
@@ -243,24 +460,98 @@ button:hover{text-decoration:underline}
 :host([dfy-q][dfy-level]) #body{background:none}
 .dfy-b.q .dfy-tag,.dfy-b.q .dfy-btn{animation:none;transform:none;box-shadow:none;border-width:1.5px;height:20px;font-size:12.5px}
 .dfy-b.q .dfy-btn:hover{transform:none;box-shadow:none;filter:brightness(1.08)}
-.dfy-lock{position:absolute;pointer-events:none;z-index:3;}
+.dfy-lock{position:absolute;pointer-events:none;z-index:3}
 .dfy-lock svg{width:100%;height:100%;display:block;opacity:.5;animation:dfy-lockspin 5s linear infinite}
 .dfy-lock.fire svg{opacity:.85}
 .dfy-lock b{position:absolute;left:50%;top:-9px;transform:translateX(-50%);background:#ff2d55;color:#fff;font:900 8px/1 sans-serif;letter-spacing:1px;padding:2px 4px;border-radius:3px;white-space:nowrap}
 .dfy-lock.in{animation:dfy-lockin .6s cubic-bezier(.2,1.3,.4,1) both}
 .dfy-lock.fire svg{animation:dfy-lockspin .4s linear infinite}
 .dfy-lock.fire b{background:#151a3d}
+:host([dfy-paused]) .dfy-tag,:host([dfy-paused]) .dfy-lock svg{animation-play-state:paused!important}
 @keyframes dfy-lockin{0%{transform:scale(3.4) rotate(-120deg);opacity:0}55%{opacity:1}100%{transform:none;opacity:1}}
 @keyframes dfy-lockspin{to{transform:rotate(360deg)}}
 @keyframes dfy-wiggle{0%,88%,100%{transform:rotate(-3deg)}92%{transform:rotate(-9deg)}96%{transform:rotate(3deg)}}
 `;
 
+  // 共享 Constructable StyleSheet（adoptedStyleSheets），避免每条评论重复解析整份 <style>
+  let badgeSheet = null;
+  function getBadgeSheet() {
+    if (badgeSheet !== null) return badgeSheet;
+    try {
+      if (typeof CSSStyleSheet !== 'undefined' && 'replaceSync' in CSSStyleSheet.prototype) {
+        const sh = new CSSStyleSheet();
+        sh.replaceSync(BADGE_CSS);
+        badgeSheet = sh;
+        return badgeSheet;
+      }
+    } catch (e) {}
+    badgeSheet = false;
+    return false;
+  }
+
   function ensureStyle(root) {
+    const sh = getBadgeSheet();
+    if (sh && 'adoptedStyleSheets' in root) {
+      if (!root.adoptedStyleSheets.includes(sh)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sh];
+      return;
+    }
     if (root.querySelector('style[data-dfy]')) return;
     const s = document.createElement('style');
     s.setAttribute('data-dfy', '');
     s.textContent = BADGE_CSS;
     root.appendChild(s);
+  }
+
+  /* 全局单例 IntersectionObserver：统一管理红靶心首次入屏动画 + 视口外暂停无限动画 */
+  let visIO = null;
+  const visData = new WeakMap();
+  const visObserved = new Set();
+  function getVisIO() {
+    if (visIO) return visIO;
+    visIO = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          const d = visData.get(e.target);
+          if (!d) {
+            visIO.unobserve(e.target);
+            visObserved.delete(e.target);
+            continue;
+          }
+          if (d.host) d.host.toggleAttribute('dfy-paused', !e.isIntersecting);
+          if (e.isIntersecting && d.playLock) {
+            const fn = d.playLock;
+            d.playLock = null;
+            fn();
+          }
+        }
+      },
+      { threshold: 0.1 }
+    );
+    return visIO;
+  }
+  function observeEl(el, host, playLock) {
+    let d = visData.get(el);
+    if (!d) {
+      d = { host, playLock: null };
+      visData.set(el, d);
+    } else {
+      d.host = host;
+    }
+    if (playLock) d.playLock = playLock;
+    if (!visObserved.has(el)) {
+      visObserved.add(el);
+      getVisIO().observe(el);
+    }
+  }
+  function unobserveEl(el) {
+    if (visIO && visObserved.has(el)) visIO.unobserve(el);
+    visObserved.delete(el);
+    visData.delete(el);
+  }
+  function clearVisObserver() {
+    if (visIO) visIO.disconnect();
+    visIO = null;
+    visObserved.clear();
   }
 
   const ICON = {
@@ -295,53 +586,67 @@ button:hover{text-decoration:underline}
 
   const RETICLE = '<svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="25" fill="none" stroke="#ff2d55" stroke-width="3.2" stroke-dasharray="9 5"/><circle cx="32" cy="32" r="17" fill="none" stroke="#ff2d55" stroke-width="2"/><path d="M32 1v13M32 50v13M1 32h13M50 32h13" stroke="#ff2d55" stroke-width="3.4" stroke-linecap="round"/></svg>';
   let lockQueue = 0;
-  /** 红靶心锁定大肥鱼头像（第一次出现在视野里时播放锁定动画） */
-  function lockOn(el, isReply, p) {
-    if (p.root.querySelector('.dfy-lock')) return;
-    const av = avatarOf(el);
-    const body = p.root.querySelector('#body') || p.root.firstElementChild;
-    if (!av || !body) return;
-    const ar = av.getBoundingClientRect(), br = body.getBoundingClientRect();
-    if (!ar.width) return;
-    body.style.position = 'relative';
-    const size = Math.max(44, ar.width * 1.7);
-    const lk = document.createElement('span');
-    lk.className = 'dfy-lock';
-    lk.innerHTML = RETICLE + '<b>LOCKED</b>';
-    Object.assign(lk.style, { left: ar.left - br.left + ar.width / 2 - size / 2 + 'px', top: ar.top - br.top + ar.height / 2 - size / 2 + 'px', width: size + 'px', height: size + 'px' });
-    body.appendChild(lk);
-    lk.style.opacity = '0';
-    const play = () => {
-      const delay = Math.min(1600, lockQueue++ * 110);
-      setTimeout(() => lockQueue--, delay + 600);
-      lk.style.opacity = '';
-      lk.style.animationDelay = delay + 'ms';
-      lk.classList.add('in');
-      setTimeout(() => DFY.sfx.lock(), delay + 380);
-    };
-    // 滚到眼前的那一刻才播放锁定动画
-    const io = new IntersectionObserver((es) => {
-      if (es.some((e) => e.isIntersecting)) {
-        io.disconnect();
-        play();
-      }
-    }, { threshold: 0.4 });
-    io.observe(el);
+
+  /** 批量挂载红靶心：先集中读 rect，再集中写 DOM，彻底消除读写交替强制回流 */
+  function flushPendingLocks(pending) {
+    if (!pending.length) return;
+    const measured = [];
+    for (const item of pending) {
+      if (item.p.root.querySelector('.dfy-lock')) continue;
+      const av = avatarOf(item.el);
+      const body = item.p.root.querySelector('#body') || item.p.root.firstElementChild;
+      if (!av || !body) continue;
+      const ar = av.getBoundingClientRect();
+      if (!ar.width) continue;
+      const br = body.getBoundingClientRect();
+      measured.push({ el: item.el, host: item.p.host, body, ar, br });
+    }
+    for (const { el, host, body, ar, br } of measured) {
+      body.style.position = 'relative';
+      const size = Math.max(44, ar.width * 1.7);
+      const lk = document.createElement('span');
+      lk.className = 'dfy-lock';
+      lk.innerHTML = RETICLE + '<b>LOCKED</b>';
+      Object.assign(lk.style, {
+        left: ar.left - br.left + ar.width / 2 - size / 2 + 'px',
+        top: ar.top - br.top + ar.height / 2 - size / 2 + 'px',
+        width: size + 'px',
+        height: size + 'px',
+        opacity: '0',
+      });
+      body.appendChild(lk);
+      const play = () => {
+        if (!lk.isConnected) return;
+        const delay = Math.min(1600, lockQueue++ * 110);
+        setTimeout(() => (lockQueue = Math.max(0, lockQueue - 1)), delay + 600);
+        lk.style.opacity = '';
+        lk.style.animationDelay = delay + 'ms';
+        lk.classList.add('in');
+        setTimeout(() => lk.isConnected && DFY.sfx.lock(), delay + 380);
+      };
+      observeEl(el, host, play);
+    }
   }
 
-  function decorate(el, isReply, a) {
+  function decorate(el, isReply, a, pendingLocks) {
     const p = partsOf(el, isReply);
     if (!p) return;
     const v = a.verdict;
+    const isQuiet = quiet();
     const show = v.level !== 'human' || (a.llm && DFY.settings.llmEnabled);
-    p.host.setAttribute('dfy-level', v.level);
-    p.host.toggleAttribute('dfy-q', quiet());
-    if (v.level === 'fish' && !quiet()) {
+    if (p.host.getAttribute('dfy-level') !== v.level) p.host.setAttribute('dfy-level', v.level);
+    if (p.host.hasAttribute('dfy-q') !== isQuiet) p.host.toggleAttribute('dfy-q', isQuiet);
+    if (v.level === 'fish' && !isQuiet) {
       ensureStyle(p.root);
-      lockOn(el, isReply, p);
+      if (!p.root.querySelector('.dfy-lock')) pendingLocks.push({ el, isReply, p });
+      else observeEl(el, p.host);
     } else {
       const old = p.root.querySelector('.dfy-lock');
-      old && old.remove();
+      if (old) old.remove();
+      if (v.level !== 'fish' || isQuiet) {
+        unobserveEl(el);
+        p.host.removeAttribute('dfy-paused');
+      }
     }
     let b = p.root.querySelector('.dfy-b');
     if (!show) {
@@ -349,7 +654,7 @@ button:hover{text-decoration:underline}
       return;
     }
     ensureStyle(p.root);
-    const sig = `${v.level}|${v.score}|${!!a.llm}|${DFY.settings.llmEnabled}|${quiet()}`;
+    const sig = `${v.level}|${v.score}|${!!a.llm}|${DFY.settings.llmEnabled}|${isQuiet}`;
     if (b && b.dataset.sig === sig) return;
     if (!b) {
       const info = p.root.querySelector('bili-comment-user-info');
@@ -367,10 +672,10 @@ button:hover{text-decoration:underline}
         if (act.dataset.act === 'ok') C.markHuman(acc);
         if (act.dataset.act === 'llm') C.llmJudge([acc], true);
       });
-      const tag = () => b.querySelector('.dfy-tag');
       b.addEventListener('mouseover', (e) => {
-        if (e.target !== tag() && !tag().contains(e.target)) return;
-        const r = tag().getBoundingClientRect();
+        const t = b.querySelector('.dfy-tag');
+        if (!t || (e.target !== t && !t.contains(e.target))) return;
+        const r = t.getBoundingClientRect();
         const acc = accOfEl(el);
         if (acc) DFY.ui.tip(true, r.left, r.bottom - 8, tipHTML(acc));
       });
@@ -378,7 +683,7 @@ button:hover{text-decoration:underline}
     }
     b.dataset.l = v.level;
     b.dataset.sig = sig;
-    b.classList.toggle('q', quiet());
+    b.classList.toggle('q', isQuiet);
     b.innerHTML = badgeHTML(a);
   }
 
@@ -426,10 +731,9 @@ button:hover{text-decoration:underline}
     if (!DFY.settings || !DFY.settings.enabled) return;
     const s = DFY.settings;
     let fishEls = 0;
-    const fishMids = new Set();
     const autoKick = [];
+    const pendingLocks = [];
     const atOn = s.hideAtFish && !atPeek;
-    const blockedNames = atOn ? new Set(Object.values(DFY.lists.block).map((b) => b.n)) : null;
     eachRenderer((el, isReply) => {
       const id = el.getAttribute('data-dfy-rpid');
       const it = id && items.get(id);
@@ -443,10 +747,11 @@ button:hover{text-decoration:underline}
         }
         const ph = el.previousElementSibling;
         if (ph && ph.classList && ph.classList.contains('dfy-fold')) ph.remove();
+        unobserveEl(el);
         return;
       }
-      decorate(el, isReply, a);
-      const at = atOn && a.verdict.level !== 'fish' ? atFish(it, blockedNames) : '';
+      decorate(el, isReply, a, pendingLocks);
+      const at = atOn && a.verdict.level !== 'fish' ? atFish(it) : '';
       if (at && !el.dataset.dfyAt) {
         el.dataset.dfyAt = at;
         el.style.display = 'none';
@@ -454,14 +759,20 @@ button:hover{text-decoration:underline}
       } else if (!at && el.dataset.dfyAt) showAt(el);
       if (a.verdict.level === 'fish') {
         if (!el.dataset.dfyFolded) fishEls++;
-        fishMids.add(it.mid);
         if (spared.has(it.mid)) return;
         if (s.mode === 'auto') autoKick.push({ el, a });
         else if (DFY.lists.block[it.mid] || s.mode === 'fold') fold(el, a);
+      } else if (el.dataset.dfyFolded) {
+        const ph = el.previousElementSibling;
+        if (ph && ph.classList && ph.classList.contains('dfy-fold')) ph.remove();
+        delete el.dataset.dfyFolded;
+        el.style.display = '';
       }
     });
+    // 集中测量并挂载红靶心，避免在循环中产生布局抖动
+    flushPendingLocks(pendingLocks);
     C.fishCount = fishEls;
-    DFY.ui.setCount(fishEls);
+    if (DFY.ui && DFY.ui.root) DFY.ui.setCount(fishEls);
     if (s.mode !== 'auto' && fishEls > lastFishCount && Date.now() - lastFound > 9000 && !DFY.ui.cannonOn) {
       lastFound = Date.now();
       DFY.ui.say(DFY.say('found', { n: fishEls }), { face: 'angry', ms: 3200 });
@@ -472,15 +783,45 @@ button:hover{text-decoration:underline}
   }
 
   /* ---------------- 自动清场 ----------------
-   * 第一次看到评论区里的大肥鱼：鲸鱼娘走过去打一个完整的响指；
+   * 第一次看到评论区里的大肥鱼：用 IntersectionObserver 等待评论区入屏，不再 1.2s 轮询重渲染；
    * 之后翻页加载出来的新大肥鱼：直接被赶走（小鱼抱着白饭碗跑掉）。 */
-  let autoSnapDone = false, autoTimer = 0, autoBusy = false;
   function commentsVisible() {
     const bc = document.querySelector('bili-comments');
     if (!bc) return false;
     const r = bc.getBoundingClientRect();
     return r.top < innerHeight * 0.85 && r.bottom > 0;
   }
+
+  function scheduleFirstAutoSnap() {
+    if (autoSnapDone || autoTimer) return;
+    if (commentsVisible()) {
+      autoTimer = setTimeout(() => {
+        autoTimer = 0;
+        if (autoSnapDone || !DFY.settings.enabled || DFY.settings.mode !== 'auto') return;
+        if (!commentsVisible()) return watchCommentsForAutoSnap();
+        autoSnapDone = true;
+        C.snap({ auto: true });
+      }, 1000);
+      return;
+    }
+    watchCommentsForAutoSnap();
+  }
+
+  function watchCommentsForAutoSnap() {
+    if (autoCommentsIO || autoSnapDone) return;
+    const bc = document.querySelector('bili-comments');
+    if (!bc) return;
+    autoCommentsIO = new IntersectionObserver(
+      (es) => {
+        if (!es.some((e) => e.isIntersecting)) return;
+        stopAutoObserver();
+        scheduleFirstAutoSnap();
+      },
+      { rootMargin: '0px 0px -15% 0px' }
+    );
+    autoCommentsIO.observe(bc);
+  }
+
   function autoKickRun(list) {
     if (autoBusy || snapping) return;
     if (quiet()) {
@@ -489,39 +830,49 @@ button:hover{text-decoration:underline}
       return;
     }
     if (!autoSnapDone) {
-      clearTimeout(autoTimer);
-      autoTimer = setTimeout(() => {
-        if (!commentsVisible()) return C.render();
-        autoSnapDone = true;
-        C.snap({ auto: true });
-      }, 1200);
+      scheduleFirstAutoSnap();
       return;
     }
     autoBusy = true;
     (async () => {
-      let n = 0, chars = 0;
-      for (const { el, a } of list) {
-        const id = el.getAttribute('data-dfy-rpid');
-        if (gone.has(id)) continue;
-        gone.add(id);
-        chars += (items.get(id) || {}).text?.length || 0;
-        n++;
-        await addBlock(a);
-        if (DFY.fx.inView(el)) {
-          const p = avatarPoint(el);
-          const f = DFY.actors.spawnFish(p.x, p.y, { mood: 'scared', size: 76 });
-          await DFY.fx.sleep(600);
-          DFY.actors.flee(f);
-          DFY.fx.collapse(el, 320);
-        } else DFY.fx.collapse(el, 0);
-        await DFY.fx.sleep(160);
+      try {
+        let n = 0, chars = 0;
+        const clearedEls = [];
+        const mids = new Set();
+        for (const { el, a } of list) {
+          const id = el.getAttribute('data-dfy-rpid');
+          if (!id || gone.has(id)) continue;
+          gone.add(id);
+          clearedEls.push(el);
+          mids.add(a.acc.mid);
+          chars += (items.get(id) || {}).text?.length || 0;
+          n++;
+          if (DFY.fx.inView(el)) {
+            const p = avatarPoint(el);
+            const f = DFY.actors.spawnFish(p.x, p.y, { mood: 'scared', size: 76 });
+            await DFY.fx.sleep(600);
+            DFY.actors.flee(f);
+            DFY.fx.collapse(el, 320);
+          } else DFY.fx.collapse(el, 0);
+          await DFY.fx.sleep(160);
+        }
+        if (n) {
+          const added = [];
+          const toBlock = [];
+          for (const mid of mids) {
+            const a = accounts.get(mid);
+            if (!a) continue;
+            if (!DFY.lists.block[mid]) added.push(mid);
+            toBlock.push(a);
+          }
+          await addBlocks(toBlock);
+          DFY.ui.say(`又有 ${n} 条大肥鱼游过来，已经赶走啦`, { face: 'smug' });
+          await DFY.recordKick(n, chars);
+          report.add(n, chars, clearedEls, added);
+        }
+      } finally {
+        autoBusy = false;
       }
-      if (n) {
-        DFY.ui.say(`又有 ${n} 条大肥鱼游过来，已经赶走啦`, { face: 'smug' });
-        DFY.recordKick(n, chars);
-        report.add(n, chars);
-      }
-      autoBusy = false;
     })();
   }
 
@@ -530,7 +881,8 @@ button:hover{text-decoration:underline}
     const lk = p && p.root.querySelector('.dfy-lock');
     if (lk) {
       lk.classList.add('fire');
-      lk.querySelector('b').textContent = 'FIRE';
+      const b = lk.querySelector('b');
+      if (b) b.textContent = 'FIRE';
     }
   }
   function avatarOf(el) {
@@ -546,15 +898,26 @@ button:hover{text-decoration:underline}
   }
 
   /* ---------------- 动作 ---------------- */
-  async function addBlock(a) {
+  async function addBlocks(list) {
+    const arr = list.filter(Boolean);
+    if (!arr.length) return;
+    const now = Date.now();
     await DFY.store.patch('blocklist', (b) => {
-      b[a.acc.mid] = { n: a.acc.uname, a: a.acc.avatar, t: Date.now(), s: a.verdict ? a.verdict.score : 0 };
+      for (const a of arr) {
+        const entry = { n: a.acc.uname, a: a.acc.avatar, t: now, s: a.verdict ? a.verdict.score : 0 };
+        b[a.acc.mid] = entry;
+        DFY.lists.block[a.acc.mid] = entry;
+      }
     });
+  }
+  async function addBlock(a) {
+    return addBlocks([a]);
   }
 
   /** 赶走一条（以及同一账号在本页的其他评论）：鲸鱼娘走过去，把鱼赶回家 */
   C.kick = async function (el, a, style) {
     if (!a) return;
+    if (style !== 'bubblePop' && (kicking || snapping)) return;
     const id = el.getAttribute('data-dfy-rpid');
     if (gone.has(id)) return;
     DFY.ui.tip(false);
@@ -565,46 +928,56 @@ button:hover{text-decoration:underline}
       const it2 = id2 && items.get(id2);
       if (it2 && it2.mid === a.acc.mid && !gone.has(id2)) all.push(e2);
     });
-    if (quiet() && style !== 'bubblePop') return quietHide(all.length ? all : [el]);
+    if (!all.length) all.push(el);
+    if (quiet() && style !== 'bubblePop') return quietHide(all);
     let chars = 0;
     for (const e2 of all) {
       const id2 = e2.getAttribute('data-dfy-rpid');
-      gone.add(id2);
+      if (id2) gone.add(id2);
       chars += (items.get(id2) || {}).text?.length || 0;
     }
     const wasBlocked = !!DFY.lists.block[a.acc.mid];
     const A = DFY.actors;
+    if (style !== 'bubblePop') kicking = true;
     DFY.ui.setBusy(true);
-    if (style === 'bubblePop') {
-      await DFY.fx.bubblePop(el);
-    } else {
-      // 1. 鲸鱼娘走到这条评论的头像旁边
-      DFY.ui.face('angry');
-      fire(el);
-      const p0 = avatarPoint(el);
-      await A.approachPoint(p0.x, p0.y);
-      // 2. 大肥鱼从头像里冒出来：先被抓包，再嘴硬或求饶
-      const p = avatarPoint(el);
-      const fish = A.spawnFish(p.x, p.y - 4, { mood: 'caught' });
-      A.alert(fish, '!?');
-      A.say(fish, DFY.say('fishCaught'), 1400);
-      DFY.sfx.bloop();
-      await DFY.fx.sleep(1150);
-      A.react(fish);
-      await DFY.fx.sleep(1300);
-      // 3. 抄家伙（巴掌 / 白饭加特林 / 扫帚 / 臭袜子 / 白饭投掷），被赶走的一律往左边走
-      let gone1 = null;
-      await DFY.weapons.run(DFY.weapons.pick(), fish, {
-        onHit() {
-          gone1 = DFY.fx.snapDust(el, { dur: 700 });
-          for (const e2 of all) if (e2 !== el) DFY.fx.collapse(e2, 300);
-        },
-      });
-      await gone1;
-      DFY.ui.face('happy', 1500);
-      await A.goHome();
+    try {
+      if (style === 'bubblePop') {
+        await DFY.fx.bubblePop(el);
+        for (const e2 of all) if (e2 !== el) DFY.fx.collapse(e2, 240);
+      } else {
+        // 1. 鲸鱼娘走到这条评论的头像旁边
+        DFY.ui.face('angry');
+        fire(el);
+        const p0 = avatarPoint(el);
+        await A.approachPoint(p0.x, p0.y);
+        // 2. 大肥鱼从头像里冒出来：先被抓包，再嘴硬或求饶
+        const p = avatarPoint(el);
+        const fish = A.spawnFish(p.x, p.y - 4, { mood: 'caught' });
+        A.alert(fish, '!?');
+        A.say(fish, DFY.say('fishCaught'), 1400);
+        DFY.sfx.bloop();
+        await DFY.fx.sleep(1150);
+        A.react(fish);
+        await DFY.fx.sleep(1300);
+        // 3. 抄家伙（巴掌 / 白饭加特林 / 扫帚 / 臭袜子 / 白饭投掷），被赶走的一律往左边走
+        let gone1 = null;
+        await DFY.weapons.run(DFY.weapons.pick(), fish, {
+          onHit() {
+            gone1 = DFY.fx.snapDust(el, { dur: 700 });
+            for (const e2 of all) if (e2 !== el) DFY.fx.collapse(e2, 300);
+          },
+        });
+        if (gone1) await gone1;
+        else {
+          for (const e2 of all) DFY.fx.collapse(e2, 200);
+        }
+        DFY.ui.face('happy', 1500);
+        await A.goHome();
+      }
+    } finally {
+      if (style !== 'bubblePop') kicking = false;
+      DFY.ui.setBusy(false);
     }
-    DFY.ui.setBusy(false);
     await addBlock(a);
     await DFY.recordKick(all.length || 1, chars);
     const undo = { label: '放回来', run: () => restore(all, a, wasBlocked, chars) };
@@ -631,7 +1004,7 @@ button:hover{text-decoration:underline}
     }
     await DFY.recordKick(-els.length, -chars);
     DFY.ui.say(DFY.say('undo'), { face: 'smug' });
-    C.rejudgeAll();
+    C.rejudgeMids([a.acc.mid]);
   }
 
   DFY.onCannonComment = function (el, isFish) {
@@ -653,15 +1026,15 @@ button:hover{text-decoration:underline}
     DFY.lists.white[a.acc.mid] = { n: a.acc.uname };
     delete DFY.lists.block[a.acc.mid];
     judge(a);
+    C.invalidateAtCache();
     DFY.ui.tip(false);
     DFY.ui.say(DFY.say('whitelist'), { face: 'cry', ms: 2200 });
     C.render();
   };
 
   /** 一键响指清场 */
-  let snapping = false;
   C.snap = async function (opt = {}) {
-    if (snapping) return;
+    if (snapping || kicking) return;
     const targets = [];
     eachRenderer((el) => {
       const id = el.getAttribute('data-dfy-rpid');
@@ -692,104 +1065,112 @@ button:hover{text-decoration:underline}
     html.style.overflowAnchor = 'none'; // 评论一条条收起时页面不要乱跳
     DFY.ui.setBusy(true);
     DFY.ui.menu(false);
-    // 1. 鲸鱼娘走到评论区上方正中
-    const bc = document.querySelector('bili-comments');
-    const br = bc ? bc.getBoundingClientRect() : { left: innerWidth / 3, width: innerWidth / 3 };
-    DFY.ui.say(opt.auto ? '进门先清场，本鲸来了！' : DFY.say('snapStart'), { face: 'smug', ms: 2200 });
-    await A.walkTo(br.left + br.width / 2 - DFY.ui.size().w / 2, 70);
-    // 2. 视野里的每条大肥鱼都冒出来，吓得发抖
-    const visible = targets.filter((el) => DFY.fx.inView(el)).slice(0, 10);
-    const fishes = [];
-    for (const el of visible) {
-      fire(el);
-      const p = avatarPoint(el);
-      const f = A.spawnFish(p.x, p.y - 4, { mood: 'scared', size: 78 });
-      fishes.push(f);
-      if (Math.random() < 0.5) A.alert(f, '!');
-      DFY.sfx.bloop();
-      await DFY.fx.sleep(140);
-    }
-    fishes.forEach((f, i) => i % 3 === 0 && A.say(f, i === 0 ? '是、是灭霸鲸鱼娘！' : DFY.say('fishPlead'), 2600));
-    await DFY.fx.sleep(800);
-    // 有几只扑通跪下求饶
-    fishes.forEach((f, i) => {
-      if (i % 3 !== 1) return;
-      A.mood(f, 'beg');
-      A.say(f, DFY.say('fishPlead'), 1800);
-    });
-    await DFY.fx.sleep(1000);
-    // 3. 响指（或者换成加特林挨个点射）
-    let n = 0, chars = 0;
-    const mids = new Set(), cleared = [], anims = [];
-    const w = DFY.settings.weapon;
-    const sweep = fishes.length > 0 && DFY.ui.mascotEl.style.display !== 'none' && (w === 'gatling' || (w === 'random' && Math.random() < 0.4));
-    if (sweep) {
-      DFY.ui.say(DFY.say('wSweep'), { face: 'angry', ms: 2200 });
-      await DFY.fx.sleep(500);
-      await DFY.weapons.sweep(fishes, (i) => {
-        anims.push(A.knock(fishes[i]));
-        anims.push(DFY.fx.snapDust(visible[i], { dur: 900 }));
-      });
-      DFY.fx.shake(6);
-    } else {
-      DFY.ui.pose('snap');
-      await DFY.fx.sleep(300);
-      DFY.sfx.snap();
-      DFY.fx.flash('rgba(200,220,255,.85)', 450);
-      DFY.fx.shake(8);
-      await DFY.fx.sleep(250);
-    }
-    for (const el of targets) {
-      const id = el.getAttribute('data-dfy-rpid');
-      if (gone.has(id)) continue;
-      gone.add(id);
-      const it = items.get(id);
-      chars += (it && it.text.length) || 0;
-      if (it) mids.add(it.mid);
-      cleared.push(el);
-      n++;
-      DFY.ui.combo(n, sweep ? '条大肥鱼吃了一梭子白饭' : '条大肥鱼化成了泡沫');
-      if (el.dataset.dfyFolded) {
-        const ph = el.previousElementSibling;
-        if (ph && ph.classList && ph.classList.contains('dfy-fold')) ph.remove();
-        delete el.dataset.dfyFolded;
-      }
-      const vi = visible.indexOf(el);
-      if (vi >= 0 && sweep) {
-        await DFY.fx.sleep(60);
-      } else if (vi >= 0) {
-        const f = fishes[vi];
-        // 大多数化灰，少数抱着白饭碗逃跑
-        anims.push(vi % 3 === 2 ? A.flee(f) : A.dust(f));
-        anims.push(DFY.fx.snapDust(el, { dur: 1400 }));
+    try {
+      // 1. 鲸鱼娘走到评论区上方正中
+      const bc = document.querySelector('bili-comments');
+      const br = bc ? bc.getBoundingClientRect() : { left: innerWidth / 3, width: innerWidth / 3 };
+      DFY.ui.say(opt.auto ? '进门先清场，本鲸来了！' : DFY.say('snapStart'), { face: 'smug', ms: 2200 });
+      await A.walkTo(br.left + br.width / 2 - DFY.ui.size().w / 2, 70);
+      // 2. 视野里的每条大肥鱼都冒出来，吓得发抖
+      const visible = targets.filter((el) => el.isConnected && DFY.fx.inView(el)).slice(0, 10);
+      const fishes = [];
+      for (const el of visible) {
+        if (!el.isConnected) continue;
+        fire(el);
+        const p = avatarPoint(el);
+        const f = A.spawnFish(p.x, p.y - 4, { mood: 'scared', size: 78 });
+        fishes.push(f);
+        if (Math.random() < 0.5) A.alert(f, '!');
         DFY.sfx.bloop();
-        await DFY.fx.sleep(280);
-      } else {
-        anims.push(DFY.fx.collapse(el, 0));
-        await DFY.fx.sleep(40);
+        await DFY.fx.sleep(140);
       }
+      fishes.forEach((f, i) => i % 3 === 0 && A.say(f, i === 0 ? '是、是灭霸鲸鱼娘！' : DFY.say('fishPlead'), 2600));
+      await DFY.fx.sleep(800);
+      // 有几只扑通跪下求饶
+      fishes.forEach((f, i) => {
+        if (i % 3 !== 1) return;
+        A.mood(f, 'beg');
+        A.say(f, DFY.say('fishPlead'), 1800);
+      });
+      await DFY.fx.sleep(1000);
+      // 3. 响指（或者换成加特林挨个点射）
+      let n = 0, chars = 0;
+      const mids = new Set(), cleared = [], anims = [];
+      const w = DFY.settings.weapon;
+      const sweep = fishes.length > 0 && DFY.ui.mascotEl.style.display !== 'none' && (w === 'gatling' || (w === 'random' && Math.random() < 0.4));
+      if (sweep) {
+        DFY.ui.say(DFY.say('wSweep'), { face: 'angry', ms: 2200 });
+        await DFY.fx.sleep(500);
+        await DFY.weapons.sweep(fishes, (i) => {
+          anims.push(A.knock(fishes[i]));
+          if (visible[i] && visible[i].isConnected) anims.push(DFY.fx.snapDust(visible[i], { dur: 900 }));
+        });
+        DFY.fx.shake(6);
+      } else {
+        DFY.ui.pose('snap');
+        await DFY.fx.sleep(300);
+        DFY.sfx.snap();
+        DFY.fx.flash('rgba(200,220,255,.85)', 450);
+        DFY.fx.shake(8);
+        await DFY.fx.sleep(250);
+      }
+      for (const el of targets) {
+        const id = el.getAttribute('data-dfy-rpid');
+        if (!id || gone.has(id)) continue;
+        gone.add(id);
+        const it = items.get(id);
+        chars += (it && it.text.length) || 0;
+        if (it) mids.add(it.mid);
+        cleared.push(el);
+        n++;
+        DFY.ui.combo(n, sweep ? '条大肥鱼吃了一梭子白饭' : '条大肥鱼化成了泡沫');
+        if (el.dataset.dfyFolded) {
+          const ph = el.previousElementSibling;
+          if (ph && ph.classList && ph.classList.contains('dfy-fold')) ph.remove();
+          delete el.dataset.dfyFolded;
+        }
+        const vi = visible.indexOf(el);
+        if (vi >= 0 && sweep) {
+          await DFY.fx.sleep(60);
+        } else if (vi >= 0 && fishes[vi]) {
+          const f = fishes[vi];
+          // 大多数化灰，少数抱着白饭碗逃跑
+          anims.push(vi % 3 === 2 ? A.flee(f) : A.dust(f));
+          if (el.isConnected) anims.push(DFY.fx.snapDust(el, { dur: 1400 }));
+          DFY.sfx.bloop();
+          await DFY.fx.sleep(280);
+        } else {
+          if (el.isConnected) anims.push(DFY.fx.collapse(el, 0));
+          await DFY.fx.sleep(30);
+        }
+      }
+      await Promise.all(anims);
+      // 一次批量写入遣返名单，避免 N 次 storage 读写与全标签页重渲染风暴
+      const added = [];
+      const toBlock = [];
+      for (const mid of mids) {
+        const a = accounts.get(mid);
+        if (!a) continue;
+        if (!DFY.lists.block[mid]) added.push(mid);
+        toBlock.push(a);
+      }
+      await addBlocks(toBlock);
+      DFY.ui.pose('cheer', 2200);
+      DFY.ui.face('happy', 2400);
+      DFY.sfx.ding();
+      DFY.fx.emit('confetti', innerWidth / 2, innerHeight * 0.3, 70);
+      await DFY.recordKick(n, chars);
+      await DFY.bump('snaps');
+      DFY.ui.say(DFY.say('snapEnd'), { face: 'happy', ms: 3200 });
+      report.show({ n, chars, accounts: mids.size, cleared, added, auto: !!opt.auto });
+      await DFY.fx.sleep(900);
+      A.goHome();
+    } finally {
+      html.style.overflowAnchor = anchor;
+      DFY.ui.setBusy(false);
+      snapping = false;
+      C.render();
     }
-    await Promise.all(anims);
-    const added = [];
-    for (const mid of mids) {
-      const a = accounts.get(mid);
-      if (a && !DFY.lists.block[mid]) added.push(mid);
-      if (a) await addBlock(a);
-    }
-    DFY.ui.pose('cheer', 2200);
-    DFY.ui.face('happy', 2400);
-    DFY.sfx.ding();
-    DFY.fx.emit('confetti', innerWidth / 2, innerHeight * 0.3, 70);
-    await DFY.recordKick(n, chars);
-    await DFY.bump('snaps');
-    DFY.ui.say(DFY.say('snapEnd'), { face: 'happy', ms: 3200 });
-    html.style.overflowAnchor = anchor;
-    report.show({ n, chars, accounts: mids.size, cleared, added, auto: !!opt.auto });
-    await DFY.fx.sleep(900);
-    A.goHome();
-    DFY.ui.setBusy(false);
-    snapping = false;
-    C.render();
   };
 
   /* ---------------- 清场战报：直接嵌在评论区上方，不弹窗 ---------------- */
@@ -800,10 +1181,12 @@ button:hover{text-decoration:underline}
       this.data = d;
       this.render(true);
     },
-    add(n, chars) {
+    add(n, chars, els = [], addedMids = []) {
       if (!this.data) this.data = { n: 0, chars: 0, accounts: 0, cleared: [], added: [], auto: true };
       this.data.n += n;
       this.data.chars += chars;
+      if (els.length) this.data.cleared.push(...els);
+      if (addedMids.length) this.data.added.push(...addedMids);
       this.render(false);
     },
     render(fresh) {
@@ -861,15 +1244,21 @@ ${DFY.mascotCSS}
       };
       root.querySelector('[data-a=undo]').onclick = async () => {
         for (const el of d.cleared) {
-          gone.delete(el.getAttribute('data-dfy-rpid'));
+          const id = el.getAttribute('data-dfy-rpid');
+          gone.delete(id);
+          if (id) peeked.add(id);
+          const it = id && items.get(id);
+          if (it) spared.add(it.mid);
           el.style.display = '';
           delete el.dataset.dfyGone;
         }
-        if (d.added.length)
+        if (d.added.length) {
           await DFY.store.patch('blocklist', (b) => {
             for (const mid of d.added) delete b[mid];
           });
-        for (const mid of d.added) delete DFY.lists.block[mid];
+          for (const mid of d.added) delete DFY.lists.block[mid];
+        }
+        if (d.n) await DFY.recordKick(-d.n, -d.chars);
         if (DFY.settings.mode === 'auto') {
           await DFY.store.patch('settings', (st) => {
             st.mode = 'mark';
@@ -877,6 +1266,7 @@ ${DFY.mascotCSS}
           DFY.settings.mode = 'mark';
         }
         this.el.remove();
+        this.el = null;
         this.data = null;
         DFY.ui.say('都放回来了，这次先饶了它们', { face: 'cry' });
         C.rejudgeAll();
@@ -901,15 +1291,19 @@ ${DFY.mascotCSS}
   };
 
   /* ---------------- DeepSeek 精判 ---------------- */
-  let llmTimer = 0;
-  const llmDone = new Set();
+  const LLM_AUTO_PAGE_CAP = 24; // 单页自动精判上限，防止大热视频意外消耗过多 Token
   function queueLLM() {
     const s = DFY.settings;
-    if (!s.llmEnabled || !s.llmKey || !s.llmAuto || !DFY.canLLM) return;
+    if (!s.enabled || !s.llmEnabled || !s.llmKey || !s.llmAuto || !DFY.canLLM) return;
+    if (llmRunning || llmAutoCount >= LLM_AUTO_PAGE_CAP) return;
     clearTimeout(llmTimer);
     llmTimer = setTimeout(() => {
-      const list = [...accounts.values()].filter((a) => a.verdict && !a.llm && !llmDone.has(a.acc.mid) && !DFY.lists.white[a.acc.mid] && !DFY.lists.block[a.acc.mid] && a.verdict.offline >= 20 && a.verdict.offline < 85);
-      if (list.length) C.llmJudge(list.slice(0, 8), false);
+      llmTimer = 0;
+      if (llmRunning || llmAutoCount >= LLM_AUTO_PAGE_CAP) return;
+      const list = [...accounts.values()].filter(
+        (a) => a.verdict && !a.llm && !llmDone.has(a.acc.mid) && !DFY.lists.white[a.acc.mid] && !DFY.lists.block[a.acc.mid] && a.verdict.offline >= 20 && a.verdict.offline < 85
+      );
+      if (list.length) C.llmJudge(list.slice(0, Math.min(8, LLM_AUTO_PAGE_CAP - llmAutoCount)), false);
     }, 1500);
   }
 
@@ -921,9 +1315,12 @@ ${DFY.mascotCSS}
     }
     list = list.filter(Boolean);
     if (!list.length) {
-      DFY.ui.say('本页没有需要精判的可疑账号~', { face: 'happy' });
+      if (manual) DFY.ui.say('本页没有需要精判的可疑账号~', { face: 'happy' });
       return;
     }
+    if (!manual && llmRunning) return;
+    if (!manual) llmRunning = true;
+    const gen = pageGen;
     for (const a of list) llmDone.add(a.acc.mid);
     const th = DFY.ui.think(DFY.say('thinking'));
     const payload = list.map((a) => ({
@@ -937,12 +1334,26 @@ ${DFY.mascotCSS}
         .slice(0, 3)
         .map((i) => i.text.slice(0, 220)),
     }));
-    const res = await DFY.callBg({ type: 'llm-judge', items: payload, model: s.llmModel });
+    let res;
+    try {
+      res = await DFY.callBg({ type: 'llm-judge', items: payload, model: s.llmModel });
+    } finally {
+      if (!manual) llmRunning = false;
+    }
+    if (gen !== pageGen) {
+      th.close();
+      return;
+    }
     if (!res || !res.ok) {
+      // 瞬时错误（429/503/超时/网络波动）回滚 llmDone，允许后续重试；密钥/余额错误不反复打扰
+      if (!res || (res.status !== 401 && res.status !== 402)) {
+        for (const a of list) llmDone.delete(a.acc.mid);
+      }
       th.close();
       DFY.ui.say(DFY.say('llmBusy'), { face: 'cry', ms: 3500 });
       return;
     }
+    if (!manual) llmAutoCount += list.length;
     th.update(res.reasoning || '嗯，让本鲸看看这些评论……');
     th.done((res.ms / 1000).toFixed(1), 3000);
     let flipped = 0;
@@ -955,9 +1366,12 @@ ${DFY.mascotCSS}
       judge(a);
       if (before !== a.verdict.level) flipped++;
     }
+    if (flipped) C.invalidateAtCache();
     DFY.bump('llmCalls');
     C.render();
-    setTimeout(() => DFY.ui.say(`DeepSeek 精判了 ${list.length} 个账号${flipped ? `，改判 ${flipped} 个` : ''}~`, { face: 'smug', ms: 2800 }), 3200);
+    setTimeout(() => gen === pageGen && DFY.ui.say(`DeepSeek 精判了 ${list.length} 个账号${flipped ? `，改判 ${flipped} 个` : ''}~`, { face: 'smug', ms: 2800 }), 3200);
+    // 自动精判还有剩余可疑账号时继续下一批（受单页上限保护）
+    if (!manual) queueLLM();
   };
 
   C.llmPage = function () {

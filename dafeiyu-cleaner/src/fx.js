@@ -1,4 +1,4 @@
-/* 特效：粒子画布、合成音效、评论退场动画（化灰 / 泡泡） */
+/* 特效：按需分配/回收的粒子画布、合成音效、评论退场动画（化灰 / 泡泡） */
 (function () {
   const DFY = (globalThis.DFY = globalThis.DFY || {});
   const fx = (DFY.fx = {});
@@ -103,29 +103,59 @@
     },
   };
 
-  /* ---------------- 粒子画布 ---------------- */
-  let canvas, g, parts = [], raf = 0;
+  /* ---------------- 粒子画布（按需分配，空闲 5 秒自动释放 GPU 显存） ---------------- */
+  const MAX_PARTS = 450;
+  let canvas = null, g = null, parts = [], raf = 0;
+  let vw = 0, vh = 0, canvasSized = false, releaseTimer = 0;
+
+  function ensureCanvasSize() {
+    if (!canvas || !g) return false;
+    clearTimeout(releaseTimer);
+    releaseTimer = 0;
+    if (canvasSized) return true;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    vw = innerWidth;
+    vh = innerHeight;
+    canvas.width = Math.max(1, Math.round(vw * dpr));
+    canvas.height = Math.max(1, Math.round(vh * dpr));
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    canvasSized = true;
+    return true;
+  }
+
+  function releaseCanvas() {
+    if (!canvas || parts.length || raf) return;
+    canvas.width = 0;
+    canvas.height = 0;
+    canvasSized = false;
+  }
+
   fx.mount = function (layer) {
+    if (canvas) return;
     canvas = document.createElement('canvas');
     canvas.className = 'fx-canvas';
+    canvas.width = 0;
+    canvas.height = 0;
     layer.appendChild(canvas);
     g = canvas.getContext('2d');
-    const resize = () => {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      canvas.width = innerWidth * dpr;
-      canvas.height = innerHeight * dpr;
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    };
-    resize();
-    addEventListener('resize', resize);
+    addEventListener('resize', () => {
+      if (!canvasSized) return;
+      canvasSized = false;
+      if (parts.length || raf) ensureCanvasSize();
+      else releaseCanvas();
+    });
   };
 
   const rand = (a, b) => a + Math.random() * (b - a);
   const quiet = () => !!(DFY.settings && DFY.settings.quiet);
   fx.quiet = quiet;
   fx.emit = function (type, x, y, n, o = {}) {
-    if (quiet()) return;
-    for (let i = 0; i < n; i++) {
+    if (quiet() || !canvas) return;
+    if (!ensureCanvasSize()) return;
+    const budget = MAX_PARTS - parts.length;
+    if (budget <= 0) return;
+    const count = Math.min(n, budget);
+    for (let i = 0; i < count; i++) {
       const p = { type, x: x + rand(-(o.spreadX || 0), o.spreadX || 0), y: y + rand(-(o.spreadY || 0), o.spreadY || 0), life: 0 };
       if (type === 'dust') {
         Object.assign(p, { vx: rand(0.6, 3.2), vy: rand(-2.2, 0.4), s: rand(1.5, 3.6), max: rand(50, 95), c: o.colors ? o.colors[(Math.random() * o.colors.length) | 0] : '#8b97b5', ay: -0.02 });
@@ -151,9 +181,13 @@
   };
 
   function tick() {
-    g.clearRect(0, 0, innerWidth, innerHeight);
-    parts = parts.filter((p) => ++p.life < p.max);
-    for (const p of parts) {
+    g.clearRect(0, 0, vw, vh);
+    // 原地压缩数组，避免 60fps 每帧 filter 分配新数组产生 GC 压力
+    let write = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (++p.life >= p.max) continue;
+      parts[write++] = p;
       const k = 1 - p.life / p.max;
       p.vy += p.ay || 0;
       p.x += p.vx;
@@ -219,9 +253,14 @@
         g.fill();
       }
     }
+    parts.length = write;
     g.globalAlpha = 1;
-    raf = parts.length ? requestAnimationFrame(tick) : 0;
-    if (!raf) g.clearRect(0, 0, innerWidth, innerHeight);
+    raf = write ? requestAnimationFrame(tick) : 0;
+    if (!raf) {
+      g.clearRect(0, 0, vw, vh);
+      clearTimeout(releaseTimer);
+      releaseTimer = setTimeout(releaseCanvas, 5000);
+    }
   }
   function star(x, y, r) {
     g.beginPath();
@@ -308,7 +347,7 @@
       const step = () => {
         const p = Math.min(1, (performance.now() - t0) / dur);
         const edge = r.left + r.width * p;
-        const rows = Math.max(4, Math.min(26, r.height / 6));
+        const rows = Math.max(3, Math.min(16, r.height / 9));
         for (let i = 0; i < rows; i++) fx.emit('dust', edge, r.top + Math.random() * r.height, 1, { colors });
         if (Math.random() < 0.15) fx.emit('bubble', edge, r.top + Math.random() * r.height, 1);
         if (p < 1) requestAnimationFrame(step);
@@ -348,5 +387,4 @@
     lift.cancel();
     el.style.opacity = '';
   };
-
 })();

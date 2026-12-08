@@ -97,7 +97,7 @@
     $('s-chars').textContent = st.chars >= 10000 ? (st.chars / 10000).toFixed(1) + '万' : st.chars;
   }
 
-  function renderLists() {
+  function renderBlocklist() {
     const all = Object.entries(S.blocklist).sort((a, b) => (b[1].t || 0) - (a[1].t || 0));
     const q = $('bl-q').value.trim().toLowerCase();
     const bl = q ? all.filter(([mid, v]) => mid.includes(q) || String(v.n || '').toLowerCase().includes(q)) : all;
@@ -107,16 +107,30 @@
           .slice(0, 300)
           .map(
             ([mid, v]) =>
-              `<li>${v.a ? `<img src="${esc(v.a.replace(/^http:/, 'https:'))}@52w_52h.webp" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">` : '<img alt="">'}<a class="n" href="https://space.bilibili.com/${esc(mid)}" target="_blank">${esc(v.n || mid)}</a><span class="d">${v.t ? new Date(v.t).toLocaleDateString() : '导入'}</span><button data-un="${esc(mid)}">放回来</button></li>`
+              `<li>${v.a ? `<img src="${esc(v.a.replace(/^http:/, 'https:'))}@52w_52h.webp" referrerpolicy="no-referrer">` : '<img alt="">'}<a class="n" href="https://space.bilibili.com/${esc(mid)}" target="_blank">${esc(v.n || mid)}</a><span class="d">${v.t ? new Date(v.t).toLocaleDateString() : '导入'}</span><button data-un="${esc(mid)}">放回来</button></li>`
           )
           .join('')
       : `<li class="empty">${q ? '没有找到这条鱼' : '还没有赶走任何大肥鱼'}</li>`;
+  }
+  function renderWhitelist() {
     const wl = Object.entries(S.whitelist).sort((a, b) => b[1].t - a[1].t);
     $('wl-n').textContent = wl.length;
     $('wl').innerHTML = wl.length
       ? wl.map(([mid, v]) => `<li><a class="n" href="https://space.bilibili.com/${esc(mid)}" target="_blank">${esc(v.n || mid)}</a><button data-unw="${esc(mid)}">移除</button></li>`).join('')
       : '<li class="empty">被误判的人类，可以在评论旁点「是人类」</li>';
   }
+  function renderLists() {
+    renderBlocklist();
+    renderWhitelist();
+  }
+  // 用捕获阶段事件委托替代内联 onerror，符合 MV3 CSP 规范
+  $('bl').addEventListener(
+    'error',
+    (e) => {
+      if (e.target && e.target.tagName === 'IMG') e.target.style.visibility = 'hidden';
+    },
+    true
+  );
 
   function renderCustom() {
     $('cm-preview').innerHTML = S.customMascot ? `<img src="${S.customMascot}" alt="">` : DFY.mascotSVG({ face: 'normal' });
@@ -250,7 +264,7 @@
   renderSeen();
   greet();
   renderHere();
-  setInterval(renderHere, 1500);
+  if (!isPage) setInterval(renderHere, 1500);
 
   /* ---------- 设置 ---------- */
   // Firefox 要求把网页内容发给第三方前取得用户授权，Chrome 不需要这一步
@@ -288,9 +302,15 @@
         );
     };
   }
+  let mascotSizeTimer = 0;
   $('mascotSize').oninput = () => {
     S.settings.mascotSize = +$('mascotSize').value;
     $('ms-val').textContent = S.settings.mascotSize + '%';
+    clearTimeout(mascotSizeTimer);
+    mascotSizeTimer = setTimeout(save, 200);
+  };
+  $('mascotSize').onchange = () => {
+    clearTimeout(mascotSizeTimer);
     save();
   };
   $('threshold').oninput = () => {
@@ -337,7 +357,12 @@
     r.className = '';
     r.textContent = '咕噜咕噜，正在连接……';
     whale() && whale().setAttribute('data-face', 'smug');
-    const res = await new Promise((ok) => chrome.runtime.sendMessage({ type: 'llm-test', key, model: S.settings.llmModel }, ok));
+    const res = await new Promise((ok) =>
+      chrome.runtime.sendMessage({ type: 'llm-test', key, model: S.settings.llmModel }, (resp) => {
+        void chrome.runtime.lastError;
+        ok(resp || null);
+      })
+    );
     $('test').disabled = false;
     if (res && res.ok) {
       r.className = 'ok';
@@ -403,7 +428,11 @@
     renderSeen();
     say('前科和精判缓存都忘光了', 'sleepy');
   });
-  $('bl-q').oninput = renderLists;
+  let blSearchTimer = 0;
+  $('bl-q').oninput = () => {
+    clearTimeout(blSearchTimer);
+    blSearchTimer = setTimeout(renderBlocklist, 150);
+  };
 
   /* ---------- 名单导入 / 导出（可以和朋友分享大肥鱼名单） ---------- */
   $('io-export').onclick = () => {

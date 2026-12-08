@@ -37,15 +37,22 @@ async function getSettings() {
 
 function parseJSON(s) {
   if (!s) return null;
+  const raw = String(s).trim();
   try {
-    return JSON.parse(s);
-  } catch (e) {
-    const m = s.match(/\{[\s\S]*\}/);
-    if (m) {
-      try {
-        return JSON.parse(m[0]);
-      } catch (e2) {}
-    }
+    return JSON.parse(raw);
+  } catch (e) {}
+  // 优先解析 ```json ... ``` 代码块
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    try {
+      return JSON.parse(fenced[1].trim());
+    } catch (e) {}
+  }
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (m) {
+    try {
+      return JSON.parse(m[0]);
+    } catch (e) {}
   }
   return null;
 }
@@ -70,7 +77,7 @@ async function chat(messages, { key, model, maxTokens = 1200 }) {
     const m = (j.choices && j.choices[0] && j.choices[0].message) || {};
     return { ok: true, content: m.content || '', reasoning: m.reasoning_content || '', ms, usage: j.usage };
   } catch (e) {
-    return { ok: false, error: e.name === 'AbortError' ? '思考太久，超时啦' : '网络错误：' + e.message, ms: Date.now() - t0 };
+    return { ok: false, error: e.name === 'AbortError' ? '思考太久，超时啦' : '网络错误：' + e.message, aborted: e.name === 'AbortError', ms: Date.now() - t0 };
   } finally {
     clearTimeout(timer);
   }
@@ -92,12 +99,14 @@ async function judgeComments(items, model) {
   const s = await getSettings();
   if (!s.llmKey) return { ok: false, error: '还没有配置 DeepSeek 密钥' };
   if (!(await consented())) return NO_CONSENT;
+  // 给思考模型的 reasoning_content + JSON 留足余量，避免批量 8 个账号时截断
+  const maxTokens = Math.min(8192, 2400 + items.length * 200);
   const res = await chat(
     [
       { role: 'system', content: SYS_COMMENTS },
       { role: 'user', content: JSON.stringify(items) },
     ],
-    { key: s.llmKey, model: model || s.llmModel, maxTokens: 1500 + items.length * 120 }
+    { key: s.llmKey, model: model || s.llmModel, maxTokens }
   );
   if (!res.ok) return res;
   const j = parseJSON(res.content);
@@ -125,15 +134,16 @@ async function judgeSpace(profile, model, vision) {
       { role: 'system', content: SYS_SPACE },
       { role: 'user', content },
     ],
-    { key: s.llmKey, model: m, maxTokens: 900 }
+    { key: s.llmKey, model: m, maxTokens: 1400 }
   );
-  if (!res.ok && useImg) {
+  // 仅在模型拒绝图片参数（400/415/422）时降级纯文本重试，避免 401/402/429/超时白等 90 秒
+  if (!res.ok && useImg && (res.status === 400 || res.status === 415 || res.status === 422)) {
     res = await chat(
       [
         { role: 'system', content: SYS_SPACE },
         { role: 'user', content: text },
       ],
-      { key: s.llmKey, model: m, maxTokens: 900 }
+      { key: s.llmKey, model: m, maxTokens: 1400 }
     );
   }
   if (!res.ok) return res;
@@ -148,7 +158,7 @@ async function testKey(key, model) {
       { role: 'system', content: '你是一只可爱的鲸鱼娘。只输出 JSON：{"hi":"不超过15字的打招呼"}' },
       { role: 'user', content: '用户刚刚给你配置好了 DeepSeek 密钥，跟用户打个招呼' },
     ],
-    { key, model: model || 'deepseek-flash', maxTokens: 300 }
+    { key, model: model || 'deepseek-flash', maxTokens: 400 }
   );
   if (!res.ok) return res;
   const j = parseJSON(res.content) || {};

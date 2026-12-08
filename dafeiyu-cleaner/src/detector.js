@@ -2,7 +2,14 @@
 (function () {
   const DFY = (globalThis.DFY = globalThis.DFY || {});
 
-  const R = (re, w, why, cap) => ({ re, w, why, cap });
+  // 对带 cap 的规则预编译全局正则，避免每条评论动态 new RegExp
+  const R = (re, w, why, cap) => ({
+    re,
+    reG: cap ? new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g') : null,
+    w,
+    why,
+    cap,
+  });
 
   const NAME_RULES = [
     R(/deep\s*seek|深度求索|\bds\b|ds家|ds是/i, 40, '名字里写着 DeepSeek'),
@@ -34,7 +41,8 @@
     R(/弹幕(?:立刻|全在|里|刷|那句|飘)/, 10, '在复述弹幕'),
     R(/(?:^|[^\d:])\d{1,2}:\d{2}(?![:\d])/, 8, '精确引用视频时间点'),
     R(/咕噜|吐泡泡|吃白饭|摇头晃脑|打工鲸|白饭管够|🐳|🐋|🐟/, 10, '满嘴咕噜和白饭'),
-    R(/缓存命中|四种(?:运行)?模式|四个(?:任务|实战|活)|不到\s*(?:5|五)\s*块|agent\s*=\s*model|一切皆插件|驾驭|马具|马鞍|装备/i, 5, '复述视频要点', 15),
+    // 收紧了过宽的泛用词（如单独的「装备」「驾驭」），避免在游戏/科普视频下误伤真人
+    R(/缓存命中率|四种(?:运行)?模式|四个(?:任务|实战|活)|不到\s*(?:5|五)\s*块|agent\s*=\s*model|一切皆插件|马具|马鞍/i, 5, '复述视频要点', 15),
     R(/从.{1,14}(?:到|一路|讲到|走到)|[：:][^。！]{0,30}、[^。！]{0,20}、/, 8, '「从……到……」总结腔'),
     R(/值得(?:看|一看|细看|存|收藏|码住)|码住|可以(?:看看|直接看)|挺适合(?:你|入门|新手)|适合(?:刚|新手|小白|入门)|正好对(?:口|得上|上)|记一笔|这条(?:给你|简直|把|值得|挺|里)|最(?:实在|实用|值钱|有料|打动|戳)/, 10, 'AI 安利话术', 20),
     R(/——/, 6, '熟练使用破折号——'),
@@ -56,7 +64,10 @@
       const m = text.match(r.re);
       if (!m) continue;
       let w = r.w;
-      if (r.cap) w = Math.min(r.cap, r.w * (text.match(new RegExp(r.re.source, 'g' + r.re.flags.replace('g', ''))) || [1]).length);
+      if (r.reG) {
+        const hits = text.match(r.reG);
+        w = Math.min(r.cap, r.w * (hits ? hits.length : 1));
+      }
       s += w;
       reasons.push({ w, why: r.why, tag, hit: m[0].slice(0, 16) });
     }
@@ -80,7 +91,7 @@
   // 去掉零宽字符、统一空白，避免用不可见字符绕过规则
   const clean = (s) => String(s || '').replace(/[\u200b-\u200f\u2060\ufeff]/g, '').replace(/[\u00a0\u3000]/g, ' ');
 
-  /** 单条评论文本得分（0~70）；ctx.uname 用来判断 @ 的是不是主人 */
+  /** 单条评论文本得分（-20~75）；ctx.uname 用来判断 @ 的是不是主人 */
   DFY.scoreText = function (text, ctx = {}) {
     text = clean(text);
     const reasons = [];
@@ -183,13 +194,14 @@
    */
   DFY.judge = function (acc, texts, ctx = {}) {
     const a = DFY.scoreAccount(acc);
-    let best = { score: 0, reasons: [] };
+    let best = null;
     let textSum = 0;
     for (const t of texts) {
       const r = typeof t === 'string' ? DFY.scoreText(t, { uname: acc.uname }) : DFY.scoreText(t.text, { uname: acc.uname, isReply: t.isReply });
       textSum += Math.max(0, r.score);
-      if (r.score > best.score || !best.reasons.length) best = r;
+      if (!best || r.score > best.score) best = r;
     }
+    if (!best) best = { score: 0, reasons: [] };
     let s = a.score + best.score;
     const reasons = [...a.reasons, ...best.reasons];
     const top = ctx.topCount == null ? texts.length : ctx.topCount;
@@ -211,8 +223,9 @@
       s += w;
       reasons.push({ w, why: ctx.calledOut > 1 ? `被 ${ctx.calledOut} 个人点名是大肥鱼` : '楼中楼有人点名它是大肥鱼', tag: 'callout' });
     }
-    // raw 不含「前科」，用来决定要不要记一笔前科，避免自我强化
-    const raw = Math.max(0, Math.min(99, Math.round(s)));
+    // raw 不含「前科」，用来决定要不要记一笔前科，避免自我强化；unclamped 用于判断是否值得拉取头像分析
+    const unclamped = Math.round(s);
+    const raw = Math.max(0, Math.min(99, unclamped));
     const prior = ctx.priorPages || 0;
     if (prior >= 2) {
       const w = Math.min(30, 10 + prior * 6);
@@ -223,31 +236,86 @@
       reasons.push({ w: 10, why: '前科：在别的页面被认出过一次', tag: 'history' });
     }
     const score = Math.max(0, Math.min(99, Math.round(s)));
-    return { score, raw, reasons: reasons.filter((r) => r.w !== 0).sort((x, y) => y.w - x.w) };
+    return { score, raw, unclamped: Math.round(s), reasons: reasons.filter((r) => r.w !== 0).sort((x, y) => y.w - x.w) };
   };
 
   /*
    * 真人经常在楼中楼点名大肥鱼（「肥鱼回去干活」「你是 AI 吧」）。
-   * items: [{mid, uname, rpid, root, text, isReply}]，返回 Map(mid -> 被几个不同的人点名)
+   * 过滤掉对整个评论区的泛泛吐槽（「评论区大肥鱼太多了」「闹鱼灾」），避免误伤真人楼主。
    */
   const CALLOUT = /大?肥鱼|肥鲸|人机|鱼小弟|回去干活|回家吃白饭|是\s*(?:AI|ai|bot|机器人)|(?:AI|ai|bot|机器人)(?:吧|吗|是吧|无疑|实锤)|别刷了|又是你|ds\s*味|deepseek\s*味/i;
-  DFY.callouts = function (list) {
-    const byRpid = new Map(), byName = new Map(), who = new Map();
-    for (const it of list) {
-      byRpid.set(String(it.rpid), it);
-      if (it.uname) byName.set(it.uname, it.mid);
-    }
-    for (const it of list) {
-      if (!it.isReply) continue;
+  const CALLOUT_DIRECT = /你是|这位是|楼上是|回去干活|回家吃白饭|别刷了|又是你|抓到|活捉|实锤|ds\s*味|deepseek\s*味|^(?:大?肥鱼|肥鲸|人机|鱼小弟)[！!？?，,\s]/i;
+  const CALLOUT_GENERAL = /评论区|闹鱼灾|全是|太多|好多|到处|满屏|一堆/;
+
+  function isAccusatoryCallout(body) {
+    if (!CALLOUT.test(body)) return false;
+    if (CALLOUT_GENERAL.test(body) && !CALLOUT_DIRECT.test(body)) return false;
+    return true;
+  }
+
+  /** 增量楼中楼点名追踪器：O(Δ) 更新，避免每批评论全量 O(N²) 扫描 */
+  DFY.createCalloutTracker = function () {
+    const byRpid = new Map();
+    const byName = new Map();
+    const who = new Map(); // targetMid -> Set<callerMid>
+    const counts = new Map(); // targetMid -> number
+    const pendingReplies = []; // 尚未解析到目标（如楼中楼先于顶层评论到达）的回复
+
+    function tryResolve(it, changed) {
       const text = clean(it.text);
       const m = text.match(/^回复\s*@([^\s:：]{1,24})\s*[:：]?\s*([\s\S]*)$/);
+      const body = m ? m[2] : text;
+      if (!isAccusatoryCallout(body)) return true; // 不是点名，无需再试
       const target = m ? byName.get(m[1]) : (byRpid.get(String(it.root)) || {}).mid;
-      if (!target || String(target) === String(it.mid)) continue;
-      if (!CALLOUT.test(m ? m[2] : text)) continue;
-      if (!who.has(target)) who.set(target, new Set());
-      who.get(target).add(String(it.mid));
+      if (!target) return false; // 目标尚未到达，暂存待补查
+      const tMid = String(target);
+      const caller = String(it.mid);
+      if (tMid === caller) return true;
+      let set = who.get(tMid);
+      if (!set) who.set(tMid, (set = new Set()));
+      const before = set.size;
+      set.add(caller);
+      if (set.size !== before) {
+        counts.set(tMid, set.size);
+        changed.add(tMid);
+      }
+      return true;
     }
-    return new Map([...who].map(([k, v]) => [String(k), v.size]));
+
+    return {
+      counts,
+      add(newItems) {
+        const changed = new Set();
+        const replies = [];
+        for (const it of newItems) {
+          byRpid.set(String(it.rpid), it);
+          if (it.uname) byName.set(it.uname, it.mid);
+          if (it.isReply) replies.push(it);
+        }
+        // 先重试此前未找到目标的回复
+        for (let i = pendingReplies.length - 1; i >= 0; i--) {
+          if (tryResolve(pendingReplies[i], changed)) pendingReplies.splice(i, 1);
+        }
+        for (const it of replies) {
+          if (!tryResolve(it, changed)) pendingReplies.push(it);
+        }
+        return changed;
+      },
+      clear() {
+        byRpid.clear();
+        byName.clear();
+        who.clear();
+        counts.clear();
+        pendingReplies.length = 0;
+      },
+    };
+  };
+
+  /** 兼容旧调用：一次性计算整页点名 */
+  DFY.callouts = function (list) {
+    const tr = DFY.createCalloutTracker();
+    tr.add(list);
+    return new Map(tr.counts);
   };
 
   DFY.levelOf = function (score, threshold) {
@@ -258,16 +326,32 @@
   };
 
   /* ---------- 头像颜色分析（鲸鱼娘 = 大面积深浅蓝） ---------- */
+  const AVATAR_CACHE_MAX = 2000;
+  const AVATAR_CONCURRENCY = 4;
   const avatarCache = new Map();
+  let sharedCanvas = null, sharedCtx = null;
+
+  function getAvatarCtx() {
+    if (sharedCtx) return sharedCtx;
+    if (typeof OffscreenCanvas !== 'undefined') {
+      sharedCanvas = new OffscreenCanvas(32, 32);
+    } else {
+      sharedCanvas = document.createElement('canvas');
+      sharedCanvas.width = sharedCanvas.height = 32;
+    }
+    sharedCtx = sharedCanvas.getContext('2d', { willReadFrequently: true });
+    return sharedCtx;
+  }
+
   function blueRatio(pic) {
     try {
-      const c = document.createElement('canvas');
-      c.width = c.height = 32;
-      const g = c.getContext('2d', { willReadFrequently: true });
+      const g = getAvatarCtx();
+      g.clearRect(0, 0, 32, 32);
       g.drawImage(pic, 0, 0, 32, 32);
       const d = g.getImageData(0, 0, 32, 32).data;
       let blue = 0;
       for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] < 32) continue;
         const r = d[i] / 255, gg = d[i + 1] / 255, b = d[i + 2] / 255;
         const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), v = mx, s = mx ? (mx - mn) / mx : 0;
         if (s <= 0.35 || v <= 0.18 || mx !== b) continue;
@@ -280,6 +364,21 @@
       return null;
     }
   }
+
+  // 并发限流队列：避免长评论区瞬间并发上百个头像请求
+  const avatarQueue = [];
+  let avatarActive = 0;
+  function pumpAvatarQueue() {
+    while (avatarActive < AVATAR_CONCURRENCY && avatarQueue.length) {
+      const job = avatarQueue.shift();
+      avatarActive++;
+      job().finally(() => {
+        avatarActive--;
+        pumpAvatarQueue();
+      });
+    }
+  }
+
   // Firefox 内容脚本里 crossOrigin 图片请求带不上 Origin 头，会被 CORS 拦下；fetch 不受影响
   const viaFetch = typeof window !== 'undefined' && typeof window.wrappedJSObject === 'object';
   DFY.avatarBlue = function (url) {
@@ -288,25 +387,48 @@
     if (avatarCache.has(key)) return avatarCache.get(key);
     const src = key.replace(/^http:/, 'https:') + '@48w_48h.png';
     const p = new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), 6000);
-      const done = (v) => {
-        clearTimeout(timer);
-        resolve(v);
-      };
-      if (viaFetch) {
-        fetch(src, { referrerPolicy: 'no-referrer' })
-          .then((r) => (r.ok ? r.blob() : Promise.reject()))
-          .then((b) => createImageBitmap(b))
-          .then((bmp) => done(blueRatio(bmp)), () => done(null));
-        return;
-      }
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.referrerPolicy = 'no-referrer';
-      img.onload = () => done(blueRatio(img));
-      img.onerror = () => done(null);
-      img.src = src;
+      avatarQueue.push(
+        () =>
+          new Promise((release) => {
+            let settled = false;
+            const timer = setTimeout(() => finish(null), 6000);
+            const finish = (v) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve(v);
+              release();
+            };
+            if (viaFetch) {
+              fetch(src, { referrerPolicy: 'no-referrer' })
+                .then((r) => (r.ok ? r.blob() : Promise.reject()))
+                .then((b) => createImageBitmap(b))
+                .then(
+                  (bmp) => {
+                    try {
+                      finish(blueRatio(bmp));
+                    } finally {
+                      if (bmp && typeof bmp.close === 'function') bmp.close();
+                    }
+                  },
+                  () => finish(null)
+                );
+              return;
+            }
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.referrerPolicy = 'no-referrer';
+            img.onload = () => finish(blueRatio(img));
+            img.onerror = () => finish(null);
+            img.src = src;
+          })
+      );
+      pumpAvatarQueue();
     });
+    if (avatarCache.size >= AVATAR_CACHE_MAX) {
+      const firstKey = avatarCache.keys().next().value;
+      avatarCache.delete(firstKey);
+    }
     avatarCache.set(key, p);
     return p;
   };

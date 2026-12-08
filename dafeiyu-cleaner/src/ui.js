@@ -162,14 +162,14 @@
 /* 泡泡大炮 */
 .cannon{position:fixed;inset:0;z-index:4;display:none;cursor:none;pointer-events:auto}
 .cannon.on{display:block}
-.reticle{position:fixed;width:48px;height:48px;margin:-24px 0 0 -24px;pointer-events:none;z-index:9}
+.reticle{position:fixed;left:0;top:0;width:48px;height:48px;margin:-24px 0 0 -24px;pointer-events:none;z-index:9;will-change:transform}
 .reticle svg{width:100%;height:100%;animation:dfy-spin 3s linear infinite}
 @keyframes dfy-spin{to{transform:rotate(360deg)}}
 .target-box{position:fixed;border:2.5px dashed var(--blue);border-radius:10px;background:rgba(37,70,184,.07);pointer-events:none;transition:all .08s;z-index:4;display:none}
 .target-box.fish{border-color:var(--pink);background:rgba(255,93,138,.1)}
 .hud{position:fixed;top:14px;left:50%;transform:translateX(-50%) rotate(-1deg);z-index:9;background:var(--ink);color:var(--paper2);font-family:var(--disp);letter-spacing:1px;padding:7px 18px;border-radius:8px;border:2.5px solid var(--paper2);box-shadow:4px 4px 0 rgba(21,26,61,.35);font-size:16px;pointer-events:none;white-space:nowrap;display:flex;align-items:center;gap:8px}
 .hud b{color:var(--cyan);font-weight:400;font-size:20px}
-.proj{position:fixed;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:2px solid var(--ink);background:radial-gradient(circle at 32% 30%,#fff 0 18%,rgba(190,235,255,.7) 30%,rgba(111,224,255,.8) 100%);pointer-events:none;z-index:9}
+.proj{position:fixed;left:0;top:0;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;border:2px solid var(--ink);background:radial-gradient(circle at 32% 30%,#fff 0 18%,rgba(190,235,255,.7) 30%,rgba(111,224,255,.8) 100%);pointer-events:none;z-index:9;will-change:transform}
 .mascot.walking .whale-box{animation:dfy-walk .26s ease-in-out infinite}
 .mascot.face-left .whale-box > svg,.mascot.face-left .whale-box img.custom{transform:scaleX(-1)}
 @keyframes dfy-walk{0%,100%{transform:translateY(0) rotate(-3deg)}50%{transform:translateY(-9px) rotate(3deg)}}
@@ -210,6 +210,7 @@ ${DFY.mascotCSS}
 
   /* ---------------- 鲸鱼娘本体 ---------------- */
   let sayTimer = 0, faceTimer = 0, lastAct = Date.now(), busy = false;
+  let posX = null, posY = null;
   const quiet = () => !!(DFY.settings && DFY.settings.quiet);
   ui.scale = 1;
   /** 鲸鱼娘当前的宽高（随大小设置变化） */
@@ -222,9 +223,8 @@ ${DFY.mascotCSS}
     if (k === ui.scale) return;
     ui.scale = k;
     ui.mascotEl.style.setProperty('--ms', k);
-    if (ui.place) {
-      const r = ui.mascotEl.getBoundingClientRect();
-      ui.place(r.left, r.top);
+    if (ui.place && posX != null && posY != null) {
+      ui.place(posX, posY);
     }
   };
   ui.face = function (f, ms) {
@@ -275,9 +275,11 @@ ${DFY.mascotCSS}
     c.classList.toggle('show', !!n);
   };
 
-  /** DeepSeek 风格思考气泡；返回 {update(text), done(seconds)} */
+  /** DeepSeek 风格思考气泡；返回 {update(text), done(seconds), close()}（防止并发调用互抢定时器） */
+  let activeThink = null;
   ui.think = function (initial) {
-    if (quiet()) return { update() {}, done() {}, close() {} };
+    if (!ui.root || quiet()) return { update() {}, done() {}, close() {} };
+    if (activeThink) activeThink.cancel();
     const t = $('.think');
     $('.bubble').classList.remove('show');
     t.classList.remove('done');
@@ -286,6 +288,7 @@ ${DFY.mascotCSS}
     const bd = $('.bd', t);
     bd.textContent = '';
     let full = initial || '', shown = 0, closed = false;
+    let doneTimer = 0, hideTimer = 0;
     const timer = setInterval(() => {
       if (shown < full.length) {
         shown = Math.min(full.length, shown + 2);
@@ -293,29 +296,45 @@ ${DFY.mascotCSS}
         bd.scrollTop = bd.scrollHeight;
       }
     }, 28);
-    ui.face('smug');
-    return {
+    const cancel = () => {
+      closed = true;
+      clearInterval(timer);
+      clearTimeout(doneTimer);
+      clearTimeout(hideTimer);
+      if (activeThink === handle) activeThink = null;
+    };
+    const handle = {
+      cancel,
       update(text) {
+        if (closed) return;
         full = text;
       },
       done(sec, keepMs = 2600) {
         if (closed) return;
         closed = true;
-        setTimeout(() => {
+        doneTimer = setTimeout(() => {
           clearInterval(timer);
+          if (activeThink !== handle) return;
           bd.textContent = full;
           bd.scrollTop = bd.scrollHeight;
           t.classList.add('done');
           $('.ht', t).textContent = `已深度思考（用时 ${sec} 秒）`;
-          setTimeout(() => t.classList.remove('show'), keepMs);
+          hideTimer = setTimeout(() => {
+            if (activeThink !== handle) return;
+            t.classList.remove('show');
+            activeThink = null;
+          }, keepMs);
         }, Math.min(1500, Math.max(0, (full.length - shown) * 14)));
       },
       close() {
-        closed = true;
-        clearInterval(timer);
-        t.classList.remove('show');
+        const isCurrent = activeThink === handle;
+        cancel();
+        if (isCurrent) t.classList.remove('show');
       },
     };
+    activeThink = handle;
+    ui.face('smug');
+    return handle;
   };
 
   function initMascot() {
@@ -325,6 +344,8 @@ ${DFY.mascotCSS}
       const { w, h } = ui.size();
       x = Math.max(4, Math.min(innerWidth - w - 4, x));
       y = Math.max(h + 7, Math.min(innerHeight - h + 3, y));
+      posX = x;
+      posY = y;
       m.style.left = x + 'px';
       m.style.top = y + 'px';
       m.classList.toggle('left', x < innerWidth / 2);
@@ -334,6 +355,10 @@ ${DFY.mascotCSS}
     const def = () => place(ui.homePoint().x, ui.homePoint().y);
     DFY.store.get('mascotPos').then((p) => (p && p.x != null ? place(Math.round(p.x * innerWidth), Math.round(p.y * innerHeight)) : def()));
     addEventListener('resize', () => {
+      if (m.style.display === 'none') {
+        if (posX != null && posY != null) place(posX, posY);
+        return;
+      }
       const r = m.getBoundingClientRect();
       place(r.left, r.top);
     });
@@ -379,7 +404,8 @@ ${DFY.mascotCSS}
       if (clicks.length >= 3) {
         ui.menu(false);
         ui.say(DFY.say('pet'), { face: 'happy', ms: 1800 });
-        DFY.fx.emit('star', m.getBoundingClientRect().left + ui.size().w / 2, m.getBoundingClientRect().top + 30, 6);
+        const mr = m.getBoundingClientRect();
+        DFY.fx.emit('star', mr.left + ui.size().w / 2, mr.top + 30, 6);
         DFY.sfx.bloop();
         DFY.bump('pets');
         return;
@@ -407,9 +433,9 @@ ${DFY.mascotCSS}
       { passive: false }
     );
 
-    // 闲聊 & 打瞌睡
+    // 闲聊 & 打瞌睡（页面隐藏、极简模式或鲸鱼娘未显示时零开销跳过）
     setInterval(() => {
-      if (busy || ui.cannonOn || m.classList.contains('min')) return;
+      if (document.hidden || busy || ui.cannonOn || quiet() || m.style.display === 'none' || m.classList.contains('min') || !(DFY.settings && DFY.settings.enabled)) return;
       const idle = Date.now() - lastAct;
       if (idle > 180000) {
         ui.face('sleepy');
@@ -427,7 +453,9 @@ ${DFY.mascotCSS}
   }
 
   ui.show = function (on) {
+    if (!ui.mascotEl) return;
     ui.mascotEl.style.display = on ? '' : 'none';
+    if (on && ui.place && posX != null && posY != null) ui.place(posX, posY);
   };
   ui.setBusy = (b) => (busy = b);
 
@@ -603,8 +631,7 @@ ${DFY.mascotCSS}
     let raf = 0;
     layer.addEventListener('pointermove', (e) => {
       if (reticle) {
-        reticle.style.left = e.clientX + 'px';
-        reticle.style.top = e.clientY + 'px';
+        reticle.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
       }
       if (raf) return;
       raf = requestAnimationFrame(() => {
@@ -652,7 +679,7 @@ ${DFY.mascotCSS}
       const t = i / 10;
       const bx = (1 - t) * (1 - t) * o.x + 2 * (1 - t) * t * mx + t * t * x;
       const by = (1 - t) * (1 - t) * o.y + 2 * (1 - t) * t * my + t * t * y;
-      frames.push({ left: bx + 'px', top: by + 'px', transform: `scale(${0.6 + t * 0.6})` });
+      frames.push({ transform: `translate3d(${bx}px, ${by}px, 0) scale(${0.6 + t * 0.6})` });
     }
     await p.animate(frames, { duration: 360, easing: 'ease-in' }).finished;
     p.remove();
